@@ -9,5 +9,6 @@
 ## OptionalDeps: Auctionator
 ## SavedVariables: PatronWorkbenchDB
 ## X-Credits: Based on PatronQueue by Rolandes-BurningBlade. Layout inspired by Patron Offers by foxlit.
+## X-Curse-Project-ID: 1839436
 
 PatronWorkbench.lua
