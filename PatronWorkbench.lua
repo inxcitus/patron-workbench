@@ -1042,6 +1042,18 @@ local function PreferQualityPlan(first, second)
     return first
 end
 
+local function InvolvesConcentration(plan)
+    if not plan then return false end
+    if plan.useConcentration or (tonumber(plan.concentrationCost) or 0) > 0 then return true end
+    return plan.reachQc ~= nil and plan.reachQc ~= plan.reachQ
+end
+
+local function ConcentrationStillValid(cached, balance)
+    if cached.concentrationBalance == balance then return true end
+    return not (InvolvesConcentration(cached) or InvolvesConcentration(cached.concentrationPlan)
+        or InvolvesConcentration(cached.noConcentrationPlan))
+end
+
 local function PlanFor(order)
     local key = SupplyKey(order)
     local concMode = ConcMode()
@@ -1059,7 +1071,7 @@ local function PlanFor(order)
     local concentrationBalance = ConcentrationBalance(concentrationCurrencyID)
     if cacheSafe and cached and cached.key == key and cached.learned == learned
         and cached.firstCraft == firstCraft and cached.concMode == concMode
-        and cached.concentrationBalanceCurrencyID == concentrationCurrencyID and cached.concentrationBalance == concentrationBalance
+        and cached.concentrationBalanceCurrencyID == concentrationCurrencyID and ConcentrationStillValid(cached, concentrationBalance)
         and cached.priceKey == PriceKey(cached.priceIDs)
         and cached.countKey == CountKey(cached.priceIDs) then
         RefreshMatCounts(cached)
@@ -1484,6 +1496,32 @@ Rebuild = function()
     rebuildCache = nil
 end
 
+local statesPending = false
+local function ApplyStates()
+    statesPending = false
+    if not PQ:IsShown() then return end
+    if InCombatLockdown() then
+        PQ.dirty = true
+        return
+    end
+    local claimed = GetClaimed()
+    local cid = claimed and tostring(claimed.orderID) or false
+    if cid ~= PQ.lastClaimedID then
+        if cid then planCache[cid] = nil end
+        if PQ.lastClaimedID then planCache[PQ.lastClaimedID] = nil end
+        PQ.lastClaimedID = cid
+        Rebuild()
+        return
+    end
+    PQ:Refresh()
+end
+
+local function UpdateStates()
+    if statesPending then return end
+    statesPending = true
+    C_Timer.After(0, ApplyStates)
+end
+
 local function SendOrderRequest(offset, token)
     local prof = PQ.profession or CurrentProfession()
     if not prof then return end
@@ -1591,8 +1629,14 @@ end
 
 -- Lock: until the game answers the previous action (Claim / Create / Complete), further clicks are ignored
 local actionLock
-local function Lock(seconds) actionLock = GetTime() + seconds end
-local function Unlock() actionLock = nil end
+local function Lock(seconds)
+    actionLock = GetTime() + seconds
+    C_Timer.After(seconds, UpdateStates)
+end
+local function Unlock()
+    actionLock = nil
+    UpdateStates()
+end
 local function IsLocked()
     if actionLock and GetTime() < actionLock then return true end
     actionLock = nil
@@ -2070,6 +2114,7 @@ for i = 1, VISIBLE do
     r.btn:SetAttribute("type", "click")
     r.btn:SetScript("PreClick", function(self, mouseButton)
         PerformOrderAction(self, r.entry, mouseButton)
+        UpdateStates()
     end)
     SetQueueTooltip(r.btn, function(self)
         local e = r.entry
@@ -2373,6 +2418,7 @@ craftNextButton:SetScript("PreClick", function(self, mouseButton)
         return
     end
     PerformOrderAction(self, entry, mouseButton)
+    UpdateStates()
 end)
 SetQueueTooltip(craftNextButton, function(self)
     GameTooltip:SetOwner(self, "ANCHOR_TOP")
@@ -2569,51 +2615,30 @@ local function InstallHooks()
     end
     page.BrowseFrame:HookScript("OnShow", UpdateEmbedding)
     page.BrowseFrame:HookScript("OnHide", UpdateEmbedding)
+    page:HookScript("OnShow", UpdateEmbedding)
     page:HookScript("OnHide", UpdateEmbedding)
+    pf:HookScript("OnShow", UpdateEmbedding)
     pf:HookScript("OnHide", UpdateEmbedding)
+    local complete = ov and ov.CompleteOrderButton
+    if complete then
+        complete:HookScript("OnShow", UpdateStates)
+        complete:HookScript("OnHide", UpdateStates)
+    end
+    for i = 1, STATICPOPUP_NUMDIALOGS or 4 do
+        local popup = _G["StaticPopup" .. i]
+        if popup then
+            popup:HookScript("OnShow", UpdateStates)
+            popup:HookScript("OnHide", UpdateStates)
+        end
+    end
+    UpdateEmbedding()
 end
 
 if EventUtil and EventUtil.ContinueOnAddOnLoaded then
     EventUtil.ContinueOnAddOnLoaded("Blizzard_Professions", InstallHooks)
 end
 
-C_Timer.NewTicker(0.4, function()
-    InstallHooks()
-    UpdateEmbedding()
-end)
-
-C_Timer.NewTicker(0.2, function()
-    if not PQ:IsShown() then return end
-    if InCombatLockdown() then
-        PQ.dirty = true
-        return
-    end
-    local claimed = GetClaimed()
-    -- The game reports a claimed order a moment after Claim (and clears it a moment after Complete / Back).
-    -- Rebuild whenever the claimed order changes, otherwise its row can be missing while all others say Busy.
-    local cid = claimed and tostring(claimed.orderID) or false
-    -- at most one rebuild per second from here, so a flapping value can never cause a rebuild storm
-    if cid ~= PQ.lastClaimedID and GetTime() - (PQ.lastClaimRebuild or 0) >= 1 then
-        if cid then
-            planCache[cid] = nil
-        end
-        if PQ.lastClaimedID and PQ.lastClaimedID ~= false then
-            planCache[tostring(PQ.lastClaimedID)] = nil
-        end
-        PQ.lastClaimedID = cid
-        PQ.lastClaimRebuild = GetTime()
-        xpcall(Rebuild, geterrorhandler())   -- an error is reported but cannot stop the ticker
-        return
-    end
-    for _, r in ipairs(rows) do
-        if r.entry and r:IsShown() then
-            local t = StateOf(r.entry, claimed)
-            ApplyButtonState(r.btn, t)
-            local mine = claimed and SameID(claimed.orderID, r.entry.order.orderID)
-            r.back:SetShown(mine and t ~= "Complete" and t ~= "Wait" and t ~= "Working..." or false)
-        end
-    end
-end)
+InstallHooks()
 
 -- ---------- events ----------
 PQ:RegisterEvent("CRAFTINGORDERS_CLAIM_ORDER_RESPONSE")
@@ -2623,6 +2648,7 @@ PQ:RegisterEvent("BAG_UPDATE_DELAYED")
 PQ:RegisterEvent("GET_ITEM_INFO_RECEIVED")
 for _, ev in ipairs({
     "CRAFTINGORDERS_CLAIMED_ORDER_UPDATED",
+    "CRAFTINGORDERS_CLAIMED_ORDER_ADDED",
     "CRAFTINGORDERS_CLAIMED_ORDER_REMOVED",
     "CRAFTINGORDERS_RELEASE_ORDER_RESPONSE",
     "CRAFTINGORDERS_CRAFT_ORDER_RESPONSE",
@@ -2633,6 +2659,21 @@ for _, ev in ipairs({
     "PLAYER_REGEN_ENABLED",
 }) do
     pcall(PQ.RegisterEvent, PQ, ev)
+end
+
+local lastMaterialCounts = {}
+local function MaterialCountsChanged()
+    local changed = false
+    for _, e in ipairs(orders) do
+        for _, m in ipairs(e.mats or {}) do
+            local count = C_Item.GetItemCount(m.itemID, true, false, true, true) or 0
+            if lastMaterialCounts[m.itemID] ~= count then
+                lastMaterialCounts[m.itemID] = count
+                changed = true
+            end
+        end
+    end
+    return changed
 end
 
 local rebuildScheduleToken = 0
@@ -2661,6 +2702,7 @@ end
 
 PQ:SetScript("OnEvent", function(self, ev, a1, a2)
     if ev == "PLAYER_REGEN_ENABLED" then
+        UpdateEmbedding()
         if self:IsShown() and self.dirty then
             self.dirty = nil
             ScheduleRebuild(0.1)
@@ -2757,19 +2799,16 @@ PQ:SetScript("OnEvent", function(self, ev, a1, a2)
         C_Timer.After(0.3, function() if PQ:IsShown() then PQ:Refresh() end end)
     elseif ev == "NEW_RECIPE_LEARNED" and self:IsShown() then
         ScheduleRebuild(0.2)
-    elseif self:IsShown() and (ev == "BAG_UPDATE_DELAYED" or ev == "CURRENCY_DISPLAY_UPDATE") then
+    elseif self:IsShown() and ((ev == "BAG_UPDATE_DELAYED" and MaterialCountsChanged())
+        or (ev == "CURRENCY_DISPLAY_UPDATE" and a1 ~= nil and a1 == ConcentrationCurrencyID())) then
         local claimed = GetClaimed()
         local claimedID = claimed and tostring(claimed.orderID)
         -- The completed-order response refreshes the queue once. Avoid rebuilding
         -- the entire expensive plan while reagents/concentration update mid-craft.
         if claimedID and (craftSent == claimedID or crafted[claimedID]) then return end
         ScheduleRebuild(0.2)
-    elseif ev == "GET_ITEM_INFO_RECEIVED" and self:IsShown() then
-        self.dirty = true
     end
-end)
-PQ:SetScript("OnUpdate", function(self)
-    if self.dirty and not InCombatLockdown() then self.dirty = nil; self:Refresh() end
+    UpdateStates()
 end)
 PQ:SetScript("OnShow", function() PQ:Request() end)
 
