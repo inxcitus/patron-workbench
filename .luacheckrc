@@ -12,6 +12,8 @@ globals = {
 }
 
 read_globals = {
+    "ChatFrameUtil",
+    "Item",
     "IsModifiedClick",
     "HandleModifiedItemClick",
     "Auctionator",

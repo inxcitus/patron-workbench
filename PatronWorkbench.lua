@@ -1964,8 +1964,25 @@ scroll:SetScript("OnVerticalScroll", function(self, off)
     FauxScrollFrame_OnVerticalScroll(self, off, ROW_H, function() PQ:Refresh() end)
 end)
 
+local function HasName(link)
+    return link ~= nil and not link:find("%[%]")
+end
+
 local function LinkItem(itemID, link, currencyID)
-    if not link and itemID then link = select(2, C_Item.GetItemInfo(itemID)) end
+    if itemID and not HasName(link) then
+        local cached = select(2, C_Item.GetItemInfo(itemID))
+        if HasName(cached) then
+            link = cached
+        else
+            if not IsModifiedClick("CHATLINK") then return end
+            local item = Item:CreateFromItemID(itemID)
+            item:ContinueOnItemLoad(function()
+                local loaded = item:GetItemLink()
+                if HasName(loaded) then ChatFrameUtil.InsertLink(loaded) end
+            end)
+            return
+        end
+    end
     if not link and currencyID and C_CurrencyInfo.GetCurrencyLink then link = C_CurrencyInfo.GetCurrencyLink(currencyID) end
     if link then HandleModifiedItemClick(link) end
 end
