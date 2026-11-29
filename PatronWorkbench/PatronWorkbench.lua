@@ -1,0 +1,2775 @@
+local ADDON = "PatronWorkbench"
+local TITLE = "Patron Workbench"
+local CALLER = ADDON
+local function Say(text) print("|cff00ccff" .. TITLE .. "|r: " .. text) end
+local PQ = CreateFrame("Frame", "PatronWorkbenchFrame", UIParent, "BasicFrameTemplateWithInset")
+PQ:Hide()
+PQ:SetFrameStrata("HIGH")
+local templateRegions = { PQ:GetRegions() }
+local templateChildren = { PQ:GetChildren() }
+
+local rows, orders, displayedOrders, pendingCraft = {}, {}, {}, nil
+local done, pendingComplete = {}, nil
+local crafted = {}
+local craftSent   -- orderID (string) we sent Create for and are waiting to finish
+local preparedConcentration -- explicit Add Conc confirmation for one exact order/setup
+
+-- The claimed order, except one we have just completed (the game keeps returning it for a short while)
+local function GetClaimed()
+    local c = C_CraftingOrders.GetClaimedOrder and C_CraftingOrders.GetClaimedOrder()
+    if c and c.orderID and done[tostring(c.orderID)] then return nil end
+    return c
+end
+local planCache = {}
+local rebuildCache
+local canRequest = true
+local requestToken = 0
+local activeCallback = nil
+local ROW_H, VISIBLE = 26, 18
+
+local AH_CUT = 0.95
+local FIRST_CRAFT_MOXIE = 10
+local PRICE_STALE_AFTER_DAYS = 3
+local MOXIE_BY_PROFESSION = {}
+local BAG_REWARDS = { [227713] = true, [246585] = true }
+
+local function InitMoxieMap()
+    if not Enum or not Enum.Profession then return end
+    local P = Enum.Profession
+    local map = {
+        [P.Alchemy] = 3256, [P.Blacksmithing] = 3257, [P.Enchanting] = 3258,
+        [P.Engineering] = 3259, [P.Herbalism] = 3260, [P.Inscription] = 3261,
+        [P.Jewelcrafting] = 3262, [P.Leatherworking] = 3263, [P.Mining] = 3264,
+        [P.Skinning] = 3265, [P.Tailoring] = 3266,
+    }
+    for k, v in pairs(map) do
+        if k then MOXIE_BY_PROFESSION[k] = v end
+    end
+end
+InitMoxieMap()
+
+-- ---------- helpers ----------
+local function DB()
+    PatronWorkbenchDB = PatronWorkbenchDB or {}
+    return PatronWorkbenchDB
+end
+
+local function Ignored()
+    local db = DB()
+    db.ignored = db.ignored or {}
+    return db.ignored
+end
+
+local function ExclusionOverride(id)
+    local t = Ignored()
+    local value = t[tostring(id)]
+    if value == nil then value = t[id] end
+    return value
+end
+
+local function IsOrderExcluded(id, profit, learned)
+    if learned == false then return true end
+    local override = ExclusionOverride(id)
+    if override ~= nil then return override and true or false end
+    local hideNonProfitable = DB().hideNonProfitable
+    if hideNonProfitable == nil then hideNonProfitable = true end
+    return hideNonProfitable and profit ~= nil and profit < 0 or false
+end
+
+local function SetExcluded(id, v)
+    local t = Ignored()
+    t[id] = nil
+    t[tostring(id)] = v and true or false
+end
+
+local function SameID(a, b)
+    if a == nil or b == nil then return false end
+    return a == b or tostring(a) == tostring(b)
+end
+
+local function Money(c)
+    if not c then return "-" end
+    local neg = c < 0
+    local s = C_CurrencyInfo.GetCoinTextureString(math.abs(math.floor(c)))
+    return neg and ("|cffff4040-" .. s .. "|r") or s
+end
+
+local function RebuildCached(bucketName, key, loader)
+    if not rebuildCache then return loader() end
+    local bucket = rebuildCache[bucketName]
+    local cached = bucket[key]
+    if cached ~= nil then
+        if cached == false then return nil end
+        return cached
+    end
+    local value = loader()
+    if value == nil then bucket[key] = false else bucket[key] = value end
+    return value
+end
+
+local function RecipeSchematic(spellID, isRecraft)
+    if not C_TradeSkillUI.GetRecipeSchematic then return nil end
+    local recraft = isRecraft and true or false
+    local key = tostring(spellID) .. ":" .. (recraft and "1" or "0")
+    return RebuildCached("schematics", key, function()
+        return C_TradeSkillUI.GetRecipeSchematic(spellID, recraft)
+    end)
+end
+
+local function RecipeInfo(spellID)
+    if not C_TradeSkillUI.GetRecipeInfo then return nil end
+    return RebuildCached("recipeInfos", spellID, function()
+        return C_TradeSkillUI.GetRecipeInfo(spellID)
+    end)
+end
+
+local function Price(itemID)
+    if not itemID then return nil end
+    return RebuildCached("prices", itemID, function()
+        if Auctionator and Auctionator.API and Auctionator.API.v1 then
+            local ok, p = pcall(Auctionator.API.v1.GetAuctionPriceByItemID, CALLER, itemID)
+            if ok and type(p) == "number" and p > 0 then return p end
+        end
+        return nil
+    end)
+end
+
+local function PriceAgeDays(itemID)
+    local api = Auctionator and Auctionator.API and Auctionator.API.v1
+    local getAge = api and api.GetAuctionAgeByItemID
+    if not itemID or type(getAge) ~= "function" then return nil end
+    return RebuildCached("priceAges", itemID, function()
+        local ok, age = pcall(getAge, CALLER, itemID)
+        if ok and type(age) == "number" and age >= 0 then return age end
+        return nil
+    end)
+end
+
+local function RewardPriceUnknown(order)
+    for _, reward in ipairs(order.npcOrderRewards or {}) do
+        if reward.itemLink then
+            local itemID = C_Item.GetItemInfoInstant(reward.itemLink)
+            if not itemID or (not BAG_REWARDS[itemID] and not Price(itemID)) then return true end
+        end
+    end
+    return false
+end
+
+local function PriceAgeStatus(itemIDs)
+    local seen, maxAge, ageUnknown = {}, nil, false
+    for _, itemID in ipairs(itemIDs) do
+        if itemID and not seen[itemID] then
+            seen[itemID] = true
+            if Price(itemID) then
+                local age = PriceAgeDays(itemID)
+                if age == nil then
+                    ageUnknown = true
+                elseif maxAge == nil or age > maxAge then
+                    maxAge = age
+                end
+            end
+        end
+    end
+    return maxAge, ageUnknown, maxAge ~= nil and maxAge >= PRICE_STALE_AFTER_DAYS or false
+end
+
+local function PriceConfidence(order, mats)
+    local materialIDs, rewardIDs = {}, {}
+    for _, material in ipairs(mats or {}) do materialIDs[#materialIDs + 1] = material.itemID end
+    for _, reward in ipairs(order.npcOrderRewards or {}) do
+        if reward.itemLink then
+            local itemID = C_Item.GetItemInfoInstant(reward.itemLink)
+            if itemID and not BAG_REWARDS[itemID] then rewardIDs[#rewardIDs + 1] = itemID end
+        end
+    end
+    local materialAge, materialAgeUnknown, materialStale = PriceAgeStatus(materialIDs)
+    local rewardAge, rewardAgeUnknown, rewardStale = PriceAgeStatus(rewardIDs)
+    local maxAge
+    if materialAge ~= nil then maxAge = materialAge end
+    if rewardAge ~= nil and (maxAge == nil or rewardAge > maxAge) then maxAge = rewardAge end
+    return maxAge, materialAgeUnknown or rewardAgeUnknown, materialStale or rewardStale,
+        materialAgeUnknown or materialStale, rewardAgeUnknown or rewardStale
+end
+
+local function ItemCount(itemID)
+    if not itemID or not C_Item.GetItemCount then return 0 end
+    return RebuildCached("itemCounts", itemID, function()
+        return C_Item.GetItemCount(itemID, true, false, true, true) or 0
+    end)
+end
+
+local function TierTag(itemID)
+    local f = C_TradeSkillUI and C_TradeSkillUI.GetItemReagentQualityByItemInfo
+    local q = f and f(itemID)
+    if type(q) == "number" and q > 0 then return " [T" .. q .. "]" end
+    return ""
+end
+
+local function ItemName(itemID)
+    local n = C_Item.GetItemNameByID(itemID)
+    if not n and C_Item.RequestLoadItemDataByID then C_Item.RequestLoadItemDataByID(itemID) end
+    return n
+end
+
+local function IsSoulbound(itemID)
+    if not C_Item.GetItemInfo then return false end
+    local bind = select(14, C_Item.GetItemInfo(itemID))
+    return Enum.ItemBind and bind == Enum.ItemBind.OnAcquire
+end
+
+local function CurrentProfession()
+    if C_TradeSkillUI.GetChildProfessionInfo then
+        local child = C_TradeSkillUI.GetChildProfessionInfo()
+        if child and child.profession then return child.profession end
+    end
+    if ProfessionsFrame and ProfessionsFrame.professionInfo and ProfessionsFrame.professionInfo.profession then
+        return ProfessionsFrame.professionInfo.profession
+    end
+    if C_TradeSkillUI.GetBaseProfessionInfo then
+        local base = C_TradeSkillUI.GetBaseProfessionInfo()
+        if base and base.profession then return base.profession end
+    end
+end
+
+local function SkillLineID()
+    if C_TradeSkillUI.GetProfessionChildSkillLineID then
+        return C_TradeSkillUI.GetProfessionChildSkillLineID()
+    end
+end
+
+local function ResultName(code)
+    for k, v in pairs(Enum.CraftingOrderResult or {}) do
+        if v == code then return k end
+    end
+    return tostring(code)
+end
+
+local function MakeCallback(fn)
+    if C_FunctionContainers and C_FunctionContainers.CreateCallback then
+        return C_FunctionContainers.CreateCallback(fn)
+    end
+    return fn
+end
+
+-- Concentration on patron orders with a quality requirement (Q2+):
+--   "prefer" = require it for quality, or use it when it lowers material value
+--   "off"    = never; preserve it for personal orders
+local function ConcMode()
+    local m = DB().concMode
+    if m == "off" then return "off" end
+    -- Restore the pre-Auto default, including profiles that were migrated to Auto.
+    DB().concMode = "prefer"
+    return "prefer"
+end
+
+local function DescribeReagent(entry)
+    if type(entry) ~= "table" then return end
+    local reagent, dataSlotIndex
+    local ri = entry.reagentInfo
+    if type(ri) == "table" then
+        if type(ri.reagent) == "table" then reagent = ri.reagent end
+        dataSlotIndex = ri.dataSlotIndex
+        reagent = reagent or ri
+    end
+    local r = entry.reagent
+    if type(r) == "table" then
+        if type(r.reagent) == "table" and (r.reagent.itemID or r.reagent.currencyID) then
+            reagent = r.reagent
+            dataSlotIndex = dataSlotIndex or r.dataSlotIndex
+        elseif r.itemID or r.currencyID then
+            reagent = reagent or r
+            dataSlotIndex = dataSlotIndex or r.dataSlotIndex
+        end
+    end
+    reagent = reagent or entry
+    local itemID = reagent.itemID
+    local currencyID = reagent.currencyID
+    if itemID == 0 then itemID = nil end
+    if currencyID == 0 then currencyID = nil end
+    dataSlotIndex = dataSlotIndex or entry.dataSlotIndex
+    return itemID, currencyID, dataSlotIndex
+end
+
+local function CollectSupplied(order)
+    local supplied = { items = {}, currencies = {} }
+    local function add(itemID, currencyID)
+        if itemID and itemID ~= 0 then supplied.items[itemID] = true end
+        if currencyID and currencyID ~= 0 then supplied.currencies[currencyID] = true end
+    end
+    for _, entry in ipairs(order.reagents or {}) do
+        local itemID, currencyID = DescribeReagent(entry)
+        add(itemID, currencyID)
+    end
+    if order.isRecraft and order.orderID and C_TradeSkillUI.GetItemSlotModificationsForOrder then
+        local ok, mods = pcall(C_TradeSkillUI.GetItemSlotModificationsForOrder, order.orderID)
+        if ok and type(mods) == "table" then
+            for _, modification in pairs(mods) do
+                if type(modification) == "table" then
+                    local reagent = modification.reagent or modification
+                    if type(reagent) == "table" then add(reagent.itemID, reagent.currencyID) end
+                end
+            end
+        end
+    end
+    return supplied
+end
+
+local function SlotKind(slot)
+    local t = slot.reagentType
+    local basic = (Enum.CraftingReagentType and Enum.CraftingReagentType.Basic) or 1
+    local finishing = (Enum.CraftingReagentType and (Enum.CraftingReagentType.Finishing or Enum.CraftingReagentType.FinishingReagent)) or 2
+    local optional = (Enum.CraftingReagentType and (Enum.CraftingReagentType.Modifying or Enum.CraftingReagentType.Optional)) or 0
+    if t == basic or t == 1 then return "basic" end
+    if t == finishing or t == 2 then return "finishing" end
+    if t == optional or t == 0 then
+        if slot.required then return "requiredOptional" end
+        return "optional"
+    end
+    return "other"
+end
+
+local function SlotIsCustomer(slot, supplied, customerAll)
+    if customerAll and SlotKind(slot) == "basic" then return true end
+    for _, rg in ipairs(slot.reagents or {}) do
+        if rg.itemID and supplied.items[rg.itemID] then return true end
+        if rg.currencyID and supplied.currencies[rg.currencyID] then return true end
+    end
+    return false
+end
+
+local function CustomerReagent(slot, supplied)
+    local found
+    for _, rg in ipairs(slot.reagents or {}) do
+        if (rg.itemID and supplied.items[rg.itemID]) or (rg.currencyID and supplied.currencies[rg.currencyID]) then
+            found = rg
+        end
+    end
+    return found or slot.reagents and slot.reagents[1]
+end
+
+local function ReagentInfo(rg, quantity, dataSlotIndex)
+    if not rg or quantity <= 0 then return nil end
+    local reagent = {}
+    if rg.itemID and rg.itemID ~= 0 then reagent.itemID = rg.itemID end
+    if rg.currencyID and rg.currencyID ~= 0 then reagent.currencyID = rg.currencyID end
+    if not reagent.itemID and not reagent.currencyID then return nil end
+    return { reagent = reagent, quantity = quantity, dataSlotIndex = dataSlotIndex }
+end
+
+local function OperationQuality(info)
+    if type(info) ~= "table" then return nil end
+    -- Blizzard's operation info already reports the resulting Q rank here,
+    -- including when concentration is applied. The crafting UI uses this value
+    -- to index recipeInfo.qualityIDs; info.quality is not the result rank.
+    local q = info.craftingQuality
+    if type(q) == "number" and q > 0 then return q end
+    return nil
+end
+
+local function OperationInfo(spellID, reagentInfos, orderID, concentrating, isRecraft)
+    local parts = { tostring(spellID), tostring(orderID), concentrating and "1" or "0", isRecraft and "R" or "N" }
+    for _, entry in ipairs(reagentInfos or {}) do
+        local reagent = entry.reagent or {}
+        parts[#parts + 1] = table.concat({
+            tostring(reagent.itemID or ""), tostring(reagent.currencyID or ""),
+            tostring(entry.quantity or ""), tostring(entry.dataSlotIndex or ""),
+        }, ":")
+    end
+    local key = table.concat(parts, "|")
+    return RebuildCached("operations", key, function()
+        local ok, info
+        -- For new crafts the reagents already include the patron's allocation.
+        -- Use the same recipe estimate as the crafting details form.
+        if not isRecraft and C_TradeSkillUI.GetCraftingOperationInfo then
+            ok, info = pcall(C_TradeSkillUI.GetCraftingOperationInfo, spellID, reagentInfos, nil, concentrating)
+        end
+        if (not ok or type(info) ~= "table") and C_TradeSkillUI.GetCraftingOperationInfoForOrder then
+            ok, info = pcall(C_TradeSkillUI.GetCraftingOperationInfoForOrder, spellID, reagentInfos, orderID, concentrating)
+        end
+        if ok and type(info) == "table" then
+            return {
+                craftingQuality = OperationQuality(info),
+                concentrationCost = tonumber(info.concentrationCost),
+                concentrationCurrencyID = (tonumber(info.concentrationCurrencyID) or 0) > 0
+                    and tonumber(info.concentrationCurrencyID) or nil,
+            }
+        end
+        return nil
+    end)
+end
+
+local function ConcentrationCurrencyID(currencyID)
+    if type(currencyID) == "number" and currencyID > 0 then return currencyID end
+    if C_TradeSkillUI.GetConcentrationCurrencyID then
+        local skillLine = SkillLineID()
+        if skillLine then
+            local ok, id = pcall(C_TradeSkillUI.GetConcentrationCurrencyID, skillLine)
+            if ok and type(id) == "number" and id > 0 then return id end
+        end
+    end
+end
+
+local function ConcentrationBalance(currencyID)
+    currencyID = ConcentrationCurrencyID(currencyID)
+    if not currencyID then return nil end
+    local info = C_CurrencyInfo.GetCurrencyInfo(currencyID)
+    return info and tonumber(info.quantity) or nil
+end
+
+local function CanAffordConcentration(op)
+    if not op or not op.concentrationCost then return false end
+    if op.concentrationCost <= 0 then return true end
+    local balance = ConcentrationBalance(op.concentrationCurrencyID)
+    return balance ~= nil and balance >= op.concentrationCost
+end
+
+local function CopyList(list)
+    local out = {}
+    for i, v in ipairs(list) do out[i] = v end
+    return out
+end
+
+local function Append(dst, src)
+    for _, v in ipairs(src) do dst[#dst + 1] = v end
+end
+
+-- Cost of materials supplied by the player (not the patron). Quality slots: cheapest combination of pure tiers that reaches minQuality.
+-- Only quality reagents + spark/optional reagents NOT supplied by the patron are passed to CraftRecipe.
+local function Analyze(order, sharedStock, concModeOverride)
+    local schematic = RecipeSchematic(order.spellID, order.isRecraft)
+    local supplied = CollectSupplied(order)
+    local customerAll = Enum.CraftingOrderReagentsType and order.reagentState == Enum.CraftingOrderReagentsType.All
+    local isRecraft = order.isRecraft or order.outputItemGUID ~= nil
+    local minQ = order.minQuality or 0
+    if minQ < 0 then minQ = 0 end
+
+    local customerOp = {}
+    local crafterOpExtras = {}
+    local crafterSlots = {}
+    local fixedMats = {}
+    local baseCost, unk = 0, false
+    local priceIDs = {}
+
+    local function Available(itemID)
+        if not itemID then return 0 end
+        if sharedStock then
+            if sharedStock[itemID] == nil then sharedStock[itemID] = ItemCount(itemID) end
+            return sharedStock[itemID]
+        end
+        return ItemCount(itemID)
+    end
+
+    local function addCost(itemID, qty)
+        if not itemID or qty <= 0 then return end
+        priceIDs[#priceIDs + 1] = itemID
+        local p = Price(itemID)
+        if p then baseCost = baseCost + p * qty else unk = true end
+    end
+
+    local function addMat(itemID, qty)
+        if not itemID or qty <= 0 then return end
+        fixedMats[#fixedMats + 1] = { itemID = itemID, need = qty }
+    end
+
+    local function considerOptional(slot, required)
+        local qty = slot.quantityRequired or 1
+        if qty <= 0 then qty = 1 end
+        if SlotIsCustomer(slot, supplied, false) or (customerAll and not isRecraft) then
+            if SlotIsCustomer(slot, supplied, false) then
+                local rg = CustomerReagent(slot, supplied)
+                local info = rg and ReagentInfo(rg, qty, slot.dataSlotIndex)
+                if info then customerOp[#customerOp + 1] = info end
+            end
+            return
+        end
+        if not required then return end
+        local picked, pickedOwned, pickedPrice, ownedPrice
+        for _, rg in ipairs(slot.reagents or {}) do
+            if rg.currencyID and not rg.itemID then
+                picked = picked or rg
+            elseif rg.itemID then
+                local owned = Available(rg.itemID) >= qty
+                -- count soulbound items only if you actually own them (they cannot be bought, but you already have them)
+                if owned or not IsSoulbound(rg.itemID) then
+                    local p = Price(rg.itemID) or math.huge
+                    priceIDs[#priceIDs + 1] = rg.itemID
+                    if owned and (not pickedOwned or p < ownedPrice) then
+                        pickedOwned, ownedPrice = rg, p
+                    end
+                    if not picked or p < pickedPrice then
+                        picked, pickedPrice = rg, p
+                    end
+                end
+            end
+        end
+        if not picked then picked = slot.reagents and slot.reagents[1] end
+        picked = pickedOwned or picked
+        local info = picked and ReagentInfo(picked, qty, slot.dataSlotIndex)
+        if not info then return end
+        crafterOpExtras[#crafterOpExtras + 1] = info
+        if picked.itemID then
+            addCost(picked.itemID, qty)
+            addMat(picked.itemID, qty)
+        end
+    end
+
+    for _, slot in ipairs(schematic and schematic.reagentSlotSchematics or {}) do
+        local kind = SlotKind(slot)
+        if isRecraft and kind == "basic" then
+            -- recraft does not take the basic materials again
+        elseif kind == "basic" then
+            local reagents = slot.reagents or {}
+            local qty = slot.quantityRequired or 0
+            local quality = #reagents > 1
+            if SlotIsCustomer(slot, supplied, customerAll) then
+                if quality then
+                    local rg = CustomerReagent(slot, supplied)
+                    local info = rg and ReagentInfo(rg, qty, slot.dataSlotIndex)
+                    if info then customerOp[#customerOp + 1] = info end
+                end
+            elseif qty > 0 then
+                if quality then
+                    crafterSlots[#crafterSlots + 1] = slot
+                    for _, rg in ipairs(reagents) do
+                        if rg.itemID then priceIDs[#priceIDs + 1] = rg.itemID end
+                    end
+                else
+                    local rg = reagents[1]
+                    if rg and rg.itemID then
+                        addCost(rg.itemID, qty)
+                        addMat(rg.itemID, qty)
+                    end
+                end
+            end
+        elseif kind == "requiredOptional" then
+            considerOptional(slot, true)
+        elseif kind == "optional" or kind == "finishing" then
+            considerOptional(slot, false)
+        end
+    end
+
+    -- Split the required quantity of a quality slot between tiers (the game allows mixing tiers in one slot).
+    -- Preferred tier first, then other tiers you have in your bags; whatever you lack is bought in the preferred tier.
+    local function TakeFromStock(stock, itemID, qty)
+        if not itemID or qty <= 0 then return qty end
+        local have = stock[itemID]
+        if have == nil then have = Available(itemID) end
+        local used = math.min(have, qty)
+        stock[itemID] = have - used
+        return qty - used
+    end
+
+    local function AllocateSlot(slot, tier, qty, stock)
+        local reagents = slot.reagents or {}
+        local entries = {}
+        if qty <= 0 then return entries end
+        stock = stock or {}
+        if type(tier) == "table" then
+            for t, rg in ipairs(reagents) do
+                local amount = tier[t] or 0
+                if amount > 0 and rg.itemID then
+                    local have = stock[rg.itemID]
+                    if have == nil then have = Available(rg.itemID) end
+                    local used = math.min(have, amount)
+                    stock[rg.itemID] = have - used
+                    entries[#entries + 1] = { rg = rg, qty = amount, buyQty = amount - used }
+                end
+            end
+            return entries
+        end
+        local order, others = {}, {}
+        if reagents[tier] and reagents[tier].itemID then order[1] = tier end
+        for t, rg in ipairs(reagents) do
+            if t ~= tier and rg.itemID then others[#others + 1] = t end
+        end
+        if minQ > 1 then
+            table.sort(others, function(a, b) return a > b end)      -- higher tier first (protect quality)
+        else
+            table.sort(others, function(a, b)                         -- quality does not matter: cheapest first
+                local pa = Price(reagents[a].itemID) or math.huge
+                local pb = Price(reagents[b].itemID) or math.huge
+                if pa ~= pb then return pa < pb end
+                return a < b
+            end)
+        end
+        for _, t in ipairs(others) do order[#order + 1] = t end
+        local take, buy, remaining = {}, {}, qty
+        for _, t in ipairs(order) do
+            if remaining <= 0 then break end
+            local have = stock[reagents[t].itemID]
+            if have == nil then have = Available(reagents[t].itemID) end
+            local use = math.min(have, remaining)
+            if use > 0 then take[t] = use; remaining = remaining - use end
+            stock[reagents[t].itemID] = have - use
+        end
+        if remaining > 0 then
+            local t = order[1] or tier
+            take[t] = (take[t] or 0) + remaining
+            buy[t] = (buy[t] or 0) + remaining
+        end
+        for t = 1, #reagents do
+            if take[t] and take[t] > 0 then
+                entries[#entries + 1] = { rg = reagents[t], qty = take[t], buyQty = buy[t] or 0 }
+            end
+        end
+        return entries
+    end
+
+    local function buildOp(choice, useConc)
+        local infos = {}
+        Append(infos, customerOp)
+        Append(infos, crafterOpExtras)
+        local cost, purchaseCost = baseCost, 0
+        local missingPrice = unk
+        local stock = {}
+        for _, m in ipairs(fixedMats) do
+            local missing = TakeFromStock(stock, m.itemID, m.need)
+            if missing > 0 then
+                local p = Price(m.itemID)
+                if p then purchaseCost = purchaseCost + p * missing else missingPrice = true end
+            end
+        end
+        for i, slot in ipairs(crafterSlots) do
+            for _, a in ipairs(AllocateSlot(slot, choice[i] or 1, slot.quantityRequired or 0, stock)) do
+                local info = ReagentInfo(a.rg, a.qty, slot.dataSlotIndex)
+                if info then infos[#infos + 1] = info end
+                if a.rg.itemID then
+                    local p = Price(a.rg.itemID)
+                    if p then cost = cost + p * a.qty else missingPrice = true end
+                    if p then purchaseCost = purchaseCost + p * a.buyQty elseif a.buyQty > 0 then missingPrice = true end
+                end
+            end
+        end
+        local op = OperationInfo(order.spellID, infos, order.orderID, useConc, isRecraft)
+        return OperationQuality(op), op, cost, purchaseCost, missingPrice, infos
+    end
+
+    local n = #crafterSlots
+
+    -- tier you own in sufficient quantity (cheapest of the owned ones); otherwise the cheapest from the auction house
+    local function PickTier(slot)
+        local qty = slot.quantityRequired or 0
+        local ownedTier, ownedPrice, cheapTier, cheapPrice
+        for t, rg in ipairs(slot.reagents or {}) do
+            if rg.itemID then
+                local p = Price(rg.itemID) or math.huge
+                if Available(rg.itemID) >= qty and (not ownedTier or p < ownedPrice) then
+                    ownedTier, ownedPrice = t, p
+                end
+                if not cheapTier or p < cheapPrice then cheapTier, cheapPrice = t, p end
+            end
+        end
+        return ownedTier or cheapTier or 1
+    end
+
+    local choice = {}
+    for i = 1, n do choice[i] = (minQ > 1) and 1 or PickTier(crafterSlots[i]) end
+    local best = nil
+
+    -- Minimize the AH spend after current stock is used; break ties by full market value.
+    local function consider(useConc)
+        local quality, op, cost, purchaseCost, missingPrice, infos = buildOp(choice, useConc)
+        if not quality and minQ > 1 then return end
+        local reached = minQ <= 1 or (quality and quality >= minQ)
+        if minQ > 1 and not reached then return end
+        if useConc and not CanAffordConcentration(op) then return end
+        local better = not best
+        if best then
+            if missingPrice ~= best.unk then
+                better = not missingPrice
+            elseif purchaseCost < best.purchaseCost then
+                better = true
+            elseif purchaseCost == best.purchaseCost and cost < best.cost then
+                better = true
+            elseif purchaseCost == best.purchaseCost and cost == best.cost and best.conc and not useConc then
+                better = true
+            end
+        end
+        if better then
+            best = {
+                choice = CopyList(choice), quality = quality, cost = cost, purchaseCost = purchaseCost, op = op,
+                conc = useConc, unk = missingPrice, operationInfos = infos,
+            }
+        end
+    end
+
+    local function rec(i, useConc)
+        if i > n then
+            consider(useConc)
+            return
+        end
+        local maxTier = math.min(3, #(crafterSlots[i].reagents or {}))
+        if maxTier < 1 then maxTier = 1 end
+        for tier = 1, maxTier do
+            choice[i] = tier
+            rec(i + 1, useConc)
+        end
+    end
+
+    local concMode = concModeOverride or ConcMode()
+    local combinationCount = 1
+    for _, slot in ipairs(crafterSlots) do
+        combinationCount = combinationCount * math.max(1, math.min(3, #(slot.reagents or {})))
+    end
+    if minQ <= 1 then
+        consider(false)
+    elseif combinationCount <= 81 then
+        if concMode == "prefer" or concMode == "concentration" then
+            rec(1, true)
+            if concMode == "prefer" and not best then rec(1, false) end
+        else
+            rec(1, false)
+        end
+    else
+        for i = 1, n do choice[i] = math.min(3, #(crafterSlots[i].reagents or {})) end
+        if concMode == "prefer" or concMode == "concentration" then
+            consider(true)
+            if concMode == "prefer" and not best then consider(false) end
+        else
+            consider(false)
+        end
+    end
+
+    if best and minQ > 1 then
+        local guard = 0
+        choice = CopyList(best.choice)
+        while guard < 8 do
+            guard = guard + 1
+            local improved = false
+            for i = 1, n do
+                if choice[i] > 1 then
+                    choice[i] = choice[i] - 1
+                    local quality, op, cost, purchaseCost, missingPrice, infos = buildOp(choice, best.conc)
+                    local reached = minQ <= 1 or (quality and quality >= minQ)
+                    local affordable = (not best.conc) or CanAffordConcentration(op)
+                    local better = false
+                    if missingPrice ~= best.unk then
+                        better = not missingPrice
+                    else
+                        better = (purchaseCost < best.purchaseCost)
+                            or (purchaseCost == best.purchaseCost and cost < best.cost)
+                    end
+                    if reached and affordable and better then
+                        best = {
+                            choice = CopyList(choice), quality = quality, cost = cost,
+                            purchaseCost = purchaseCost, op = op,
+                            conc = best.conc, unk = missingPrice, operationInfos = infos,
+                        }
+                        improved = true
+                        break
+                    else
+                        choice[i] = choice[i] + 1
+                    end
+                end
+            end
+            if not improved then break end
+        end
+    end
+
+    if best and minQ > 1 then
+        local function MixCount(quantity, tiers)
+            local count = 1
+            for i = 1, tiers - 1 do count = count * (quantity + i) / i end
+            return math.floor(count + 0.5)
+        end
+        local function VisitMixes(quantity, tiers, visit)
+            local mix = {}
+            local function walk(tier, remaining)
+                if tier == tiers then
+                    mix[tier] = remaining
+                    return visit(CopyList(mix)) ~= false
+                end
+                for amount = 0, remaining do
+                    mix[tier] = amount
+                    if not walk(tier + 1, remaining - amount) then return false end
+                end
+                return true
+            end
+            walk(1, quantity)
+        end
+        local function BetterMix(purchaseCost, cost, missingPrice, current)
+            if missingPrice ~= current.unk then return not missingPrice end
+            return purchaseCost < current.purchaseCost
+                or (purchaseCost == current.purchaseCost and cost < current.cost)
+        end
+
+        -- Check affordable mixed-tier purchases too, with a queue-plan-wide budget.
+        -- Older recipes can have many possible splits. Sample across each slot's
+        -- full range so the budget doesn't spend all its checks on one end.
+        -- The pure-tier search above has already found the safe quality baseline.
+        local maxMixesPerSlot = 500
+        local maxMixChecks = 24
+        local mixChecksRemaining = maxMixChecks
+        for _ = 1, 2 do
+            if mixChecksRemaining <= 0 then break end
+            local eligibleSlots = 0
+            for _, slot in ipairs(crafterSlots) do
+                local quantity = slot.quantityRequired or 0
+                local tiers = math.min(3, #(slot.reagents or {}))
+                if quantity > 0 and tiers > 1 and MixCount(quantity, tiers) <= maxMixesPerSlot then
+                    eligibleSlots = eligibleSlots + 1
+                end
+            end
+            local slotsRemaining = eligibleSlots
+            local improved = false
+            for i, slot in ipairs(crafterSlots) do
+                local quantity = slot.quantityRequired or 0
+                local tiers = math.min(3, #(slot.reagents or {}))
+                local mixCount = quantity > 0 and tiers > 1 and MixCount(quantity, tiers) or 0
+                if mixCount > 0 and mixCount <= maxMixesPerSlot then
+                    if mixChecksRemaining <= 0 then break end
+                    local slotBudget = math.min(mixCount, math.ceil(mixChecksRemaining / math.max(1, slotsRemaining)))
+                    local slotChecks = 0
+                    local mixIndex, nextSampleIndex = 0, 1
+                    local slotBest = best
+                    VisitMixes(quantity, tiers, function(mix)
+                        mixIndex = mixIndex + 1
+                        if mixIndex ~= nextSampleIndex then return true end
+                        if slotChecks >= slotBudget or mixChecksRemaining <= 0 then return false end
+                        slotChecks = slotChecks + 1
+                        mixChecksRemaining = mixChecksRemaining - 1
+                        local trial = CopyList(slotBest.choice)
+                        trial[i] = mix
+                        local quality, op, cost, purchaseCost, missingPrice, infos = buildOp(trial, slotBest.conc)
+                        local reached = quality and quality >= minQ
+                        local affordable = (not slotBest.conc) or CanAffordConcentration(op)
+                        if reached and affordable and BetterMix(purchaseCost, cost, missingPrice, slotBest) then
+                            slotBest = {
+                                choice = trial, quality = quality, cost = cost,
+                                purchaseCost = purchaseCost, op = op,
+                                conc = slotBest.conc, unk = missingPrice, operationInfos = infos,
+                            }
+                        end
+                        if slotChecks >= slotBudget or mixChecksRemaining <= 0 then return false end
+                        nextSampleIndex = math.floor(slotChecks * (mixCount - 1) / math.max(1, slotBudget - 1)) + 1
+                        return true
+                    end)
+                    slotsRemaining = slotsRemaining - 1
+                    if slotBest ~= best then
+                        best = slotBest
+                        improved = true
+                    end
+                end
+            end
+            if not improved then break end
+        end
+    end
+
+    local reachQ, reachQc, useConcentration, qualityOK, qualityKnown, cost, purchaseCost, unknownPrice, operationInfos, op, concentrationCost, concentrationCurrencyID
+    if not best then
+        for i = 1, n do choice[i] = PickTier(crafterSlots[i]) end
+        local q, op0, cost0, purchaseCost0, miss0, infos = buildOp(choice, false)
+        local qC, concentrationOp
+        if minQ > 1 then qC, concentrationOp = buildOp(choice, true) else qC = q end
+        reachQ, reachQc = q, qC
+        useConcentration = false
+        qualityKnown = minQ <= 1 or q ~= nil
+        qualityOK = minQ <= 1 or (q ~= nil and q >= minQ)
+        cost, purchaseCost, unknownPrice = cost0, purchaseCost0, miss0
+        operationInfos = infos
+        op = op0
+        concentrationCost = concentrationOp and tonumber(concentrationOp.concentrationCost) or 0
+        concentrationCurrencyID = concentrationOp and concentrationOp.concentrationCurrencyID
+    else
+        local without = best.conc and select(1, buildOp(best.choice, false)) or best.quality
+        local with, concentrationOp
+        if best.conc then
+            with, concentrationOp = best.quality, best.op
+        elseif minQ > 1 then
+            with, concentrationOp = buildOp(best.choice, true)
+        else
+            with = best.quality
+        end
+        reachQ, reachQc = without, with
+        useConcentration = best.conc and true or false
+        qualityKnown = true
+        qualityOK = minQ <= 1 or (best.quality ~= nil and best.quality >= minQ)
+        cost, purchaseCost, unknownPrice = best.cost, best.purchaseCost, best.unk
+        operationInfos = best.operationInfos
+        op = best.op
+        concentrationCost = concentrationOp and tonumber(concentrationOp.concentrationCost) or 0
+        concentrationCurrencyID = concentrationOp and concentrationOp.concentrationCurrencyID
+    end
+
+    -- Keep the exact allocation that produced the quoted quality and concentration cost.
+    -- CraftRecipe takes only the crafter's entries. Fixed materials already include required extras.
+    local craftInfos, needByID = {}, {}
+    for _, m in ipairs(fixedMats) do
+        needByID[m.itemID] = (needByID[m.itemID] or 0) + m.need
+    end
+    local fixedEntryCount = #customerOp + #crafterOpExtras
+    for i = #customerOp + 1, #operationInfos do
+        local info = operationInfos[i]
+        craftInfos[#craftInfos + 1] = info
+        local itemID = info.reagent.itemID
+        if i > fixedEntryCount and itemID then
+            needByID[itemID] = (needByID[itemID] or 0) + info.quantity
+        end
+    end
+    local mats, need = {}, {}
+    for itemID, qty in pairs(needByID) do
+        local have = Available(itemID)
+        mats[#mats + 1] = { itemID = itemID, need = qty, have = have }
+        if qty > have then need[#need + 1] = { itemID = itemID, qty = qty - have } end
+    end
+
+    local recipeInfo = RecipeInfo(order.spellID)
+    local learned = (not recipeInfo) or recipeInfo.learned ~= false
+    local firstCraft = recipeInfo and recipeInfo.firstCraft and true or false
+
+    local resolvedConcentrationCost = concentrationCost or 0
+    if useConcentration and op then
+        resolvedConcentrationCost = tonumber(op.concentrationCost) or resolvedConcentrationCost
+    end
+    return {
+        need = need, cost = cost, purchaseCost = purchaseCost,
+        craftInfos = craftInfos, operationInfos = operationInfos,
+        unk = unknownPrice, mats = mats,
+        minQ = minQ, reachQ = reachQ, reachQc = reachQc, useConcentration = useConcentration,
+        qualityOK = qualityOK and learned, qualityKnown = qualityKnown, learned = learned, firstCraft = firstCraft,
+        concentrationCost = resolvedConcentrationCost,
+        concentrationCurrencyID = concentrationCurrencyID or (op and op.concentrationCurrencyID),
+        priceIDs = priceIDs, isRecraft = isRecraft,
+    }
+end
+
+local function RewardValue(order)
+    local v = 0
+    for _, rw in ipairs(order.npcOrderRewards or {}) do
+        if rw.itemLink then
+            local id = C_Item.GetItemInfoInstant(rw.itemLink)
+            local count = tonumber(rw.count) or 1
+            if id and not BAG_REWARDS[id] then
+                local p = Price(id)
+                if p then v = v + p * AH_CUT * count end
+            end
+        end
+    end
+    return v
+end
+
+local function OrderResults(order, firstCraft, profession)
+    local results = {}
+    for _, rw in ipairs(order.npcOrderRewards or {}) do
+        if rw.itemLink then
+            local id, _, _, _, icon = C_Item.GetItemInfoInstant(rw.itemLink)
+            results[#results + 1] = { link = rw.itemLink, itemID = id, icon = icon, count = rw.count }
+        elseif rw.currencyType then
+            local ci = C_CurrencyInfo.GetCurrencyInfo(rw.currencyType)
+            results[#results + 1] = { currencyID = rw.currencyType, icon = ci and ci.iconFileID, count = rw.count }
+        end
+    end
+    if firstCraft and profession then
+        local moxieID = MOXIE_BY_PROFESSION[profession]
+        if moxieID then
+            local already = false
+            for _, r in ipairs(results) do
+                if r.currencyID == moxieID then already = true break end
+            end
+            if not already then
+                local ci = C_CurrencyInfo.GetCurrencyInfo(moxieID)
+                results[#results + 1] = { currencyID = moxieID, icon = ci and ci.iconFileID, count = FIRST_CRAFT_MOXIE, firstCraft = true }
+            end
+        end
+    end
+    return results
+end
+
+local function PriceKey(ids)
+    local parts, seen = {}, {}
+    for _, id in ipairs(ids or {}) do
+        if not seen[id] then
+            seen[id] = true
+            local p = Price(id)
+            parts[#parts + 1] = tostring(id) .. "=" .. (p and tostring(math.floor(p)) or "?")
+        end
+    end
+    table.sort(parts)
+    return table.concat(parts, ",")
+end
+
+local function SupplyKey(order)
+    local parts = {}
+    for _, entry in ipairs(order.reagents or {}) do
+        local itemID, currencyID = DescribeReagent(entry)
+        parts[#parts + 1] = tostring(itemID or currencyID or "?")
+    end
+    table.sort(parts)
+    return table.concat(parts, ",") .. "#" .. tostring(order.minQuality or 0) .. (order.isRecraft and "R" or "") .. ":" .. tostring(order.reagentState)
+end
+
+local function RefreshMatCounts(plan)
+    for _, m in ipairs(plan.mats or {}) do
+        m.have = ItemCount(m.itemID)
+    end
+    local need = {}
+    for _, m in ipairs(plan.mats or {}) do
+        local miss = math.max(0, m.need - m.have)
+        if miss > 0 then need[#need + 1] = { itemID = m.itemID, qty = miss } end
+    end
+    plan.need = need
+end
+
+local function CountKey(ids)
+    local parts, seen = {}, {}
+    for _, id in ipairs(ids or {}) do
+        if not seen[id] then
+            seen[id] = true
+            parts[#parts + 1] = id .. "=" .. ItemCount(id)
+        end
+    end
+    table.sort(parts)
+    return table.concat(parts, ",")
+end
+
+local function PreferQualityPlan(first, second)
+    if not first then return second end
+    if not second then return first end
+    if first.qualityOK ~= second.qualityOK then
+        return first.qualityOK and first or second
+    end
+    if first.unk ~= second.unk then
+        return first.unk and second or first
+    end
+    if first.cost ~= second.cost then
+        return first.cost < second.cost and first or second
+    end
+    if first.purchaseCost ~= second.purchaseCost then
+        return first.purchaseCost < second.purchaseCost and first or second
+    end
+    -- Equal value: save concentration for personal orders.
+    if first.useConcentration ~= second.useConcentration then
+        return first.useConcentration and second or first
+    end
+    return first
+end
+
+local function PlanFor(order)
+    local key = SupplyKey(order)
+    local concMode = ConcMode()
+    local recipeInfo = RecipeInfo(order.spellID)
+    local learned = (not recipeInfo) or recipeInfo.learned ~= false
+    local firstCraft = recipeInfo and recipeInfo.firstCraft and true or false
+    -- Recraft slot modifications can be revealed only after claim; don't reuse
+    -- a pre-claim plan for them. Regular orders have all plan inputs in SupplyKey.
+    local cacheSafe = not (order.isRecraft or order.outputItemGUID ~= nil)
+    local cached = planCache[tostring(order.orderID)]
+    local concentrationCurrencyID = ConcentrationCurrencyID()
+    if not concentrationCurrencyID and cached then
+        concentrationCurrencyID = cached.concentrationBalanceCurrencyID
+    end
+    local concentrationBalance = ConcentrationBalance(concentrationCurrencyID)
+    if cacheSafe and cached and cached.key == key and cached.learned == learned
+        and cached.firstCraft == firstCraft and cached.concMode == concMode
+        and cached.concentrationBalanceCurrencyID == concentrationCurrencyID and cached.concentrationBalance == concentrationBalance
+        and cached.priceKey == PriceKey(cached.priceIDs)
+        and cached.countKey == CountKey(cached.priceIDs) then
+        RefreshMatCounts(cached)
+        if cached.concentrationPlan then RefreshMatCounts(cached.concentrationPlan) end
+        if cached.noConcentrationPlan then RefreshMatCounts(cached.noConcentrationPlan) end
+        return cached
+    end
+    local plan = Analyze(order)
+    if concMode == "prefer" and (order.minQuality or 0) > 1 and plan.useConcentration then
+        local concentrationPlan = plan
+        local noConcentrationPlan = Analyze(order, nil, "off")
+        plan = PreferQualityPlan(concentrationPlan, noConcentrationPlan)
+        if plan == concentrationPlan then
+            plan.noConcentrationPlan = noConcentrationPlan
+        else
+            plan.concentrationPlan = concentrationPlan
+        end
+        local trackedPriceIDs = {}
+        Append(trackedPriceIDs, concentrationPlan.priceIDs or {})
+        Append(trackedPriceIDs, noConcentrationPlan.priceIDs or {})
+        plan.priceIDs = trackedPriceIDs
+    end
+    plan.key = key
+    plan.concMode = concMode
+    plan.concentrationBalanceCurrencyID = concentrationCurrencyID or plan.concentrationCurrencyID
+    plan.concentrationBalance = ConcentrationBalance(plan.concentrationBalanceCurrencyID)
+    plan.priceKey = PriceKey(plan.priceIDs)
+    plan.countKey = CountKey(plan.priceIDs)
+    -- Unknown Auctionator prices are safe to cache too: PriceKey above invalidates
+    -- the plan as soon as a quote appears, while CountKey catches inventory changes.
+    if cacheSafe and plan.qualityKnown then planCache[tostring(order.orderID)] = plan end
+    return plan
+end
+
+local Rebuild
+local SORT_COLUMNS = {
+    name = { descending = false, value = function(e) return (e.name or ""):lower() end },
+    patron = { descending = false, value = function(e) return (e.patron or ""):lower() end },
+    commission = { descending = true, value = function(e) return tonumber(e.commission) end },
+    rewards = { descending = true, value = function(e) return tonumber(e.reward) end },
+    profit = { descending = true, value = function(e) return tonumber(e.profit) end },
+    use = { descending = true, value = function(e) return e.excluded and 0 or 1 end },
+    cost = { descending = false, value = function(e) return tonumber(e.cost) end },
+    materials = { descending = false, value = function(e)
+        local missing = 0
+        for _, material in ipairs(e.mats or {}) do
+            missing = missing + math.max(0, (material.need or 0) - (material.have or 0))
+        end
+        return missing
+    end },
+    quality = { descending = false, value = function(e) return tonumber(e.minQ) end },
+    concentration = { descending = false, value = function(e)
+        return tonumber(e.useConcentration and e.concentrationCost or e.concentrationOptionCost or e.concentrationCost)
+    end },
+}
+
+local function SortOrders()
+    local db = DB()
+    local column = db.orderSortColumn
+    if not SORT_COLUMNS[column] then
+        column = "profit"
+        db.orderSortColumn = column
+    end
+    if type(db.orderSortDescending) ~= "boolean" then
+        db.orderSortDescending = SORT_COLUMNS[column].descending
+    end
+
+    local pinnedEntry
+    local claimed = GetClaimed()
+    local pinnedOrderID = claimed and claimed.orderID
+        or (pendingCraft and pendingCraft.order and pendingCraft.order.orderID)
+    if pinnedOrderID and db.pinnedClaimedOrderID == tostring(pinnedOrderID) then
+        for i = #orders, 1, -1 do
+            if SameID(orders[i].order.orderID, pinnedOrderID) then
+                pinnedEntry = table.remove(orders, i)
+                break
+            end
+        end
+    elseif db.pinnedClaimedOrderID
+        and not (pendingCraft and db.pinnedClaimedOrderID == tostring(pendingCraft.order.orderID)) then
+        db.pinnedClaimedOrderID = nil
+        db.pinnedClaimedOrderPosition = nil
+    end
+
+    local getValue = SORT_COLUMNS[column].value
+    local descending = db.orderSortDescending
+    table.sort(orders, function(a, b)
+        local av, bv = getValue(a), getValue(b)
+        if av ~= bv then
+            if av == nil then return false end
+            if bv == nil then return true end
+            if descending then return av > bv end
+            return av < bv
+        end
+        if (a.unk == true) ~= (b.unk == true) then return not a.unk end
+        local an, bn = (a.name or ""):lower(), (b.name or ""):lower()
+        if an ~= bn then return an < bn end
+        return tostring(a.order.orderID) < tostring(b.order.orderID)
+    end)
+
+    if pinnedEntry then
+        local position = math.floor(tonumber(db.pinnedClaimedOrderPosition) or 1)
+        position = math.max(1, math.min(position, #orders + 1))
+        table.insert(orders, position, pinnedEntry)
+    end
+end
+
+local function RebuildNow()
+    local claimedNow = GetClaimed()
+    local pinnedOrderID = claimedNow and claimedNow.orderID
+        or (pendingCraft and pendingCraft.order and pendingCraft.order.orderID)
+    local previousClaimedPosition
+    if pinnedOrderID then
+        for i, e in ipairs(orders) do
+            if SameID(e.order.orderID, pinnedOrderID) then
+                previousClaimedPosition = i
+                break
+            end
+        end
+        local db = DB()
+        local claimedID = tostring(pinnedOrderID)
+        if db.pinnedClaimedOrderID ~= claimedID then
+            db.pinnedClaimedOrderID = claimedID
+            db.pinnedClaimedOrderPosition = previousClaimedPosition or 1
+        elseif type(db.pinnedClaimedOrderPosition) ~= "number" then
+            db.pinnedClaimedOrderPosition = previousClaimedPosition or 1
+        end
+    else
+        DB().pinnedClaimedOrderID = nil
+        DB().pinnedClaimedOrderPosition = nil
+    end
+    wipe(orders)
+    local profession = PQ.profession or CurrentProfession()
+    local source = PQ.fetched
+    if not source then source = C_CraftingOrders.GetCrafterOrders() or {} end
+    local list = {}
+    local seen = {}
+    for _, o in ipairs(source) do
+        if claimedNow and SameID(o.orderID, claimedNow.orderID) then o = claimedNow end
+        if o.orderID and not seen[tostring(o.orderID)] then
+            seen[tostring(o.orderID)] = true
+            list[#list + 1] = o
+        end
+    end
+    if claimedNow and claimedNow.orderID and not seen[tostring(claimedNow.orderID)] then
+        if claimedNow.orderType == nil or claimedNow.orderType == Enum.CraftingOrderType.Npc then
+            list[#list + 1] = claimedNow
+        end
+    end
+
+    for _, o in ipairs(list) do
+        if (o.orderType == nil or o.orderType == Enum.CraftingOrderType.Npc)
+            and not done[tostring(o.orderID)] then
+            local plan = PlanFor(o)
+            local commission = (tonumber(o.tipAmount) or 0) - (tonumber(o.consortiumCut) or 0)
+            local reward = RewardValue(o)
+            local rewardUnk = RewardPriceUnknown(o)
+            local out = C_TradeSkillUI.GetRecipeOutputItemData(o.spellID)
+            local name = (out and out.itemID and ItemName(out.itemID))
+                or (C_Spell.GetSpellName(o.spellID)) or ("Recipe " .. tostring(o.spellID))
+            local outputItemID = out and out.itemID
+            orders[#orders + 1] = {
+                order = o, name = name, patron = o.customerName or "?",
+                outputItemID = outputItemID, outputLink = out and out.hyperlink,
+                outputIcon = (out and out.icon) or (outputItemID and C_Item.GetItemIconByID(outputItemID)),
+                commission = commission, reward = reward, cost = plan.cost, purchaseCost = plan.purchaseCost,
+                profit = commission + reward - plan.cost,
+                need = plan.need, craftInfos = plan.craftInfos, operationInfos = plan.operationInfos, unk = plan.unk or rewardUnk,
+                materialUnk = plan.unk, rewardUnk = rewardUnk, mats = plan.mats,
+                minQ = plan.minQ > 0 and plan.minQ or (o.minQuality or 1),
+                results = OrderResults(o, false, profession),
+                reachQ = plan.reachQ, reachQc = plan.reachQc,
+                useConcentration = plan.useConcentration, qualityOK = plan.qualityOK,
+                qualityKnown = plan.qualityKnown,
+                learned = plan.learned, concentrationCost = plan.concentrationCost,
+                concentrationCurrencyID = plan.concentrationCurrencyID,
+                concentrationPlan = plan.concentrationPlan,
+                noConcentrationPlan = plan.noConcentrationPlan,
+                isRecraft = plan.isRecraft,
+                excluded = IsOrderExcluded(o.orderID, commission + reward - plan.cost, plan.learned),
+                firstCraftAvailable = plan.firstCraft,
+            }
+        end
+    end
+    -- Show first-craft Moxie once per recipe, not once per queued order.
+    local firstCraftCandidates = {}
+    for _, e in ipairs(orders) do
+        if e.firstCraftAvailable then
+            local key = tostring(e.order.spellID)
+            local current = firstCraftCandidates[key]
+            if not current or (current.excluded and not e.excluded)
+                or (current.excluded == e.excluded and e.profit > current.profit) then
+                firstCraftCandidates[key] = e
+            end
+        end
+    end
+    for _, e in pairs(firstCraftCandidates) do
+        e.results = OrderResults(e.order, true, profession)
+    end
+    for _, e in ipairs(orders) do
+        e.excluded = IsOrderExcluded(e.order.orderID, e.profit, e.learned)
+        e.firstCraftAvailable = nil
+    end
+    for _, e in ipairs(orders) do
+        e.priceAge, e.priceAgeUnknown, e.stalePrice, e.materialPriceApprox, e.rewardPriceApprox = PriceConfidence(e.order, e.mats)
+        e.priceApprox = e.materialPriceApprox or e.rewardPriceApprox
+    end
+
+    -- Treat concentration as a queue-wide budget and prioritize the most valuable
+    -- concentration uses while honoring the selected Prefer / Off mode.
+    local concMode = ConcMode()
+    local concentrationCandidates = {}
+    local concentrationCurrencyID = ConcentrationCurrencyID()
+    for _, e in ipairs(orders) do
+        e.wantConcentration = false
+        e.concentrationSelected = false
+        e.concentrationReserved = false
+        e.concentrationOptionCost = nil
+        e.plannedConcentrationProfit = nil
+        local exclusionOverride = ExclusionOverride(e.order.orderID)
+        local manuallyExcluded = exclusionOverride == true
+        if concMode ~= "off" and e.learned ~= false and not manuallyExcluded and e.minQ > 1 then
+            local currentPlan = {
+                qualityOK = e.qualityOK, unk = e.materialUnk, cost = e.cost, purchaseCost = e.purchaseCost,
+                useConcentration = e.useConcentration, concentrationCost = e.concentrationCost,
+                concentrationCurrencyID = e.concentrationCurrencyID,
+            }
+            local noConc, withConc
+            if e.useConcentration then
+                withConc = currentPlan
+                noConc = e.noConcentrationPlan or Analyze(e.order, nil, "off")
+            else
+                noConc = currentPlan
+                withConc = e.concentrationPlan or Analyze(e.order, nil, "concentration")
+            end
+            if withConc and withConc.qualityOK and withConc.useConcentration then
+                concentrationCurrencyID = concentrationCurrencyID or withConc.concentrationCurrencyID or e.concentrationCurrencyID
+                e.concentrationCurrencyID = e.concentrationCurrencyID or withConc.concentrationCurrencyID
+                local mandatory = not noConc.qualityOK
+                local cost = tonumber(withConc.concentrationCost) or 0
+                local benefit
+                if mandatory then
+                    benefit = e.commission + e.reward - withConc.cost
+                else
+                    -- If the order already meets quality without concentration,
+                    -- only the material-cost savings are a benefit of spending it.
+                    benefit = noConc.cost - withConc.cost
+                end
+                e.concentrationOptionCost = cost
+                e.concentrationMandatory = mandatory
+                e.concentrationBenefit = benefit
+                local _, noAgeUnknown, noStale = PriceConfidence(e.order, noConc.mats)
+                local _, withAgeUnknown, withStale = PriceConfidence(e.order, withConc.mats)
+                local uncertain = e.unk or noConc.unk or withConc.unk
+                    or noAgeUnknown or noStale or withAgeUnknown or withStale
+                local canRank = concMode == "prefer"
+                local optionalSavingsKnown = not noConc.unk and not withConc.unk
+                local projectedProfit = e.commission + e.reward - withConc.cost
+                local hiddenByProfit = DB().hideNonProfitable ~= false
+                    and exclusionOverride == nil and projectedProfit < 0
+                if canRank and not hiddenByProfit
+                    and (mandatory or (optionalSavingsKnown and benefit > 0)) then
+                    local rate = cost > 0 and benefit / cost or math.huge
+                    concentrationCandidates[#concentrationCandidates + 1] = {
+                        entry = e, mandatory = mandatory, cost = cost,
+                        benefit = benefit, rate = rate, uncertain = uncertain,
+                        projectedProfit = projectedProfit,
+                    }
+                end
+            end
+        end
+    end
+
+    table.sort(concentrationCandidates, function(a, b)
+        if a.rate ~= b.rate then return a.rate > b.rate end
+        if a.projectedProfit ~= b.projectedProfit then return a.projectedProfit > b.projectedProfit end
+        return tostring(a.entry.order.orderID) < tostring(b.entry.order.orderID)
+    end)
+    local concentrationBalance = ConcentrationBalance(concentrationCurrencyID)
+    if concentrationBalance == nil then concentrationBalance = math.huge end
+    local shadowApprox = false
+    local lowestSelectedRate, highestUnfundedRate = math.huge, 0
+    for _, candidate in ipairs(concentrationCandidates) do
+        if candidate.uncertain then shadowApprox = true end
+        if candidate.cost <= concentrationBalance then
+            candidate.entry.wantConcentration = true
+            candidate.entry.concentrationSelected = true
+            candidate.entry.plannedConcentrationProfit = candidate.projectedProfit
+            concentrationBalance = concentrationBalance - candidate.cost
+            if candidate.rate < lowestSelectedRate then lowestSelectedRate = candidate.rate end
+        else
+            candidate.entry.concentrationReserved = true
+            if candidate.rate and candidate.rate > highestUnfundedRate then highestUnfundedRate = candidate.rate end
+        end
+    end
+    local shadowValue = highestUnfundedRate
+    if lowestSelectedRate < math.huge then shadowValue = math.min(shadowValue, lowestSelectedRate) end
+    for _, e in ipairs(orders) do
+        e.concentrationShadowValue = shadowValue
+        e.concentrationShadowApprox = shadowApprox
+    end
+
+    -- Reserve shared bag stock for priced, higher-profit included orders first.
+    -- Re-analyze an order only when an earlier order consumed one of the
+    -- materials in its plan; unaffected orders can keep their cached analysis.
+    local planning, queuedNeed = {}, {}
+    local concentrationPlanChanged = false
+    for _, e in ipairs(orders) do
+        if (not e.excluded or e.wantConcentration) and (e.qualityOK ~= false or e.wantConcentration) then
+            planning[#planning + 1] = e
+            if e.useConcentration ~= e.wantConcentration then concentrationPlanChanged = true end
+            for _, m in ipairs(e.mats or {}) do
+                queuedNeed[m.itemID] = (queuedNeed[m.itemID] or 0) + m.need
+            end
+        end
+    end
+    local hasSharedDemand = false
+    for itemID, qty in pairs(queuedNeed) do
+        if qty > ItemCount(itemID) then hasSharedDemand = true; break end
+    end
+    if hasSharedDemand or concentrationPlanChanged then
+        table.sort(planning, function(a, b)
+            if a.unk ~= b.unk then return not a.unk end
+            if a.priceApprox ~= b.priceApprox then return not a.priceApprox end
+            local aProfit = a.wantConcentration and (a.plannedConcentrationProfit or a.profit) or a.profit
+            local bProfit = b.wantConcentration and (b.plannedConcentrationProfit or b.profit) or b.profit
+            if aProfit ~= bProfit then return aProfit > bProfit end
+            if a.purchaseCost ~= b.purchaseCost then return a.purchaseCost > b.purchaseCost end
+            return tostring(a.order.orderID) < tostring(b.order.orderID)
+        end)
+        local sharedStock = {}
+        local remainingConcentration = ConcentrationBalance(concentrationCurrencyID)
+        if remainingConcentration == nil then remainingConcentration = math.huge end
+
+        local function ApplyQueuePlan(e, plan)
+            e.cost, e.purchaseCost, e.materialUnk = plan.cost, plan.purchaseCost, plan.unk
+            e.unk = e.materialUnk or e.rewardUnk
+            e.profit = e.commission + e.reward - plan.cost
+            e.need, e.mats, e.craftInfos = plan.need, plan.mats, plan.craftInfos
+            e.operationInfos = plan.operationInfos
+            e.minQ = plan.minQ > 0 and plan.minQ or (e.order.minQuality or 1)
+            e.reachQ, e.reachQc = plan.reachQ, plan.reachQc
+            e.useConcentration, e.qualityOK = plan.useConcentration, plan.qualityOK
+            e.qualityKnown, e.learned = plan.qualityKnown, plan.learned
+            e.concentrationCost = plan.concentrationCost
+            e.concentrationCurrencyID = plan.concentrationCurrencyID
+            e.isRecraft = plan.isRecraft
+            e.priceAge, e.priceAgeUnknown, e.stalePrice, e.materialPriceApprox, e.rewardPriceApprox = PriceConfidence(e.order, e.mats)
+            e.priceApprox = e.materialPriceApprox or e.rewardPriceApprox
+        end
+
+        for _, e in ipairs(planning) do
+            local stockAffected = false
+            for _, m in ipairs(e.mats or {}) do
+                if sharedStock[m.itemID] == nil then sharedStock[m.itemID] = ItemCount(m.itemID) end
+                if sharedStock[m.itemID] < m.have then stockAffected = true end
+            end
+            local modeChanged = e.useConcentration ~= e.wantConcentration
+            local plan
+            if modeChanged or stockAffected then
+                plan = Analyze(e.order, sharedStock, e.wantConcentration and "concentration" or "off")
+            end
+
+            if e.wantConcentration then
+                local wouldUse, cost
+                if plan then
+                    wouldUse, cost = plan.useConcentration, plan.concentrationCost or 0
+                else
+                    wouldUse, cost = e.useConcentration, e.concentrationCost or 0
+                end
+                if not wouldUse or cost > remainingConcentration then
+                    e.concentrationReserved = true
+                    e.concentrationSelected = false
+                    e.wantConcentration = false
+                    plan = Analyze(e.order, sharedStock, "off")
+                else
+                    remainingConcentration = remainingConcentration - cost
+                    e.concentrationSelected = true
+                end
+            end
+
+            if plan then ApplyQueuePlan(e, plan) end
+
+            if e.qualityOK ~= false then
+                for _, m in ipairs(e.mats or {}) do
+                    if sharedStock[m.itemID] == nil then sharedStock[m.itemID] = ItemCount(m.itemID) end
+                    sharedStock[m.itemID] = math.max(0, sharedStock[m.itemID] - m.need)
+                end
+            end
+        end
+    end
+
+    for _, e in ipairs(orders) do
+        e.marketProfit = e.commission + e.reward - e.cost
+        e.profit = e.marketProfit
+        e.excluded = IsOrderExcluded(e.order.orderID, e.profit, e.learned)
+        e.concentrationOpportunityCost = 0
+        e.concentrationNetGain = nil
+        local concentrationCost = e.useConcentration and e.concentrationCost
+            or e.concentrationOptionCost
+        if not e.excluded and e.concentrationSelected and concentrationCost and e.concentrationBenefit then
+            e.concentrationOpportunityCost = concentrationCost * shadowValue
+            e.concentrationNetGain = e.concentrationBenefit - e.concentrationOpportunityCost
+        end
+    end
+
+    -- Keep the claimed order at its original queue position while the rest follows the selected column.
+    SortOrders()
+    PQ:Refresh()
+end
+
+Rebuild = function()
+    if InCombatLockdown() then
+        PQ.dirty = true
+        return
+    end
+    -- Keep fast API lookups consistent for this one synchronous pass only.
+    -- A later bag, price, or currency update gets a fresh cache.
+    if rebuildCache then return RebuildNow() end
+    rebuildCache = { prices = {}, priceAges = {}, itemCounts = {}, operations = {}, schematics = {}, recipeInfos = {} }
+    xpcall(RebuildNow, geterrorhandler())
+    rebuildCache = nil
+end
+
+local function SendOrderRequest(offset, token)
+    local prof = PQ.profession or CurrentProfession()
+    if not prof then return end
+    if activeCallback and activeCallback.Cancel then activeCallback:Cancel() end
+    local cb = MakeCallback(function(result, _, _, expectMoreRows, respOffset)
+        if token ~= requestToken then return end
+        local okResult = Enum.CraftingOrderResult and Enum.CraftingOrderResult.Ok
+        local throttle = Enum.CraftingOrderResult and (
+            result == Enum.CraftingOrderResult.ThrottleViolation or result == Enum.CraftingOrderResult.Timeout)
+        if okResult and result ~= okResult then
+            if throttle and (PQ.requestRetries or 0) < 4 then
+                PQ.requestRetries = (PQ.requestRetries or 0) + 1
+                canRequest = false
+                C_Timer.After(1.0, function()
+                    if token ~= requestToken then return end
+                    SendOrderRequest(offset, token)
+                end)
+                return
+            end
+            Say("Could not load patron orders (" .. ResultName(result) .. "). Click Refresh to try again.")
+            return
+        end
+        PQ.requestRetries = 0
+        local page = C_CraftingOrders.GetCrafterOrders() or {}
+        PQ.fetched = PQ.fetched or {}
+        for _, o in ipairs(page) do PQ.fetched[#PQ.fetched + 1] = o end
+        local nextOffset = (tonumber(respOffset) or offset or 0) + #page
+        if expectMoreRows and #page > 0 and nextOffset > (offset or 0) then
+            C_Timer.After(0.05, function()
+                if token ~= requestToken then return end
+                SendOrderRequest(nextOffset, token)
+            end)
+            return
+        end
+        Rebuild()
+    end)
+    activeCallback = cb
+    local ST = Enum.CraftingOrderSortType or {}
+    local function send()
+        canRequest = false
+        C_CraftingOrders.RequestCrafterOrders({
+            orderType = Enum.CraftingOrderType.Npc,
+            profession = prof,
+            searchFavorites = false,
+            initialNonPublicSearch = false,
+            primarySort = { sortType = ST.ItemName or 0, reversed = false },
+            secondarySort = { sortType = ST.MaxTip or ST.Tip or ST.ItemName or 0, reversed = false },
+            forCrafter = true,
+            offset = offset or 0,
+            callback = cb,
+        })
+    end
+    if canRequest then
+        send()
+    else
+        PQ.pendingSend = send
+        C_Timer.After(8, function()
+            if PQ.pendingSend == send and token == requestToken then
+                PQ.pendingSend = nil
+                send()
+            end
+        end)
+    end
+end
+
+function PQ:Request()
+    local prof = CurrentProfession()
+    if not prof then
+        Say("Open a profession's Crafting Orders to load patron orders.")
+        return
+    end
+    PQ.profession = prof
+    requestToken = requestToken + 1
+    PQ.fetched = {}
+    PQ.requestRetries = 0
+    PQ.pendingSend = nil
+    SendOrderRequest(0, requestToken)
+end
+
+-- ---------- craft ----------
+local function OrderViewFrame()
+    return ProfessionsFrame and ProfessionsFrame.OrdersPage and ProfessionsFrame.OrdersPage.OrderView
+end
+
+local function OrderViewShowsOrder(orderView, order)
+    return orderView and orderView:IsShown() and orderView.order and order
+        and SameID(orderView.order.orderID, order.orderID)
+end
+
+local function FindConfirmButton()
+    for i = 1, (STATICPOPUP_NUMDIALOGS or 4) do
+        local f = _G["StaticPopup" .. i]
+        if f and f:IsShown() then
+            local which = tostring(f.which or ""):upper()
+            local txt = f.text and f.text.GetText and f.text:GetText() or ""
+            local hit = which:find("CRAFT") or which:find("ORDER") or txt:find("Crafting Order")
+                or (CRAFTING_ORDER_FULFILL_OWN_REAGENTS_CONFIRM and txt == CRAFTING_ORDER_FULFILL_OWN_REAGENTS_CONFIRM)
+            if hit then
+                local b = f.Button1 or f.button1 or _G["StaticPopup" .. i .. "Button1"]
+                if b and b:IsShown() then return b end
+            end
+        end
+    end
+end
+
+-- Lock: until the game answers the previous action (Claim / Create / Complete), further clicks are ignored
+local actionLock
+local function Lock(seconds) actionLock = GetTime() + seconds end
+local function Unlock() actionLock = nil end
+local function IsLocked()
+    if actionLock and GetTime() < actionLock then return true end
+    actionLock = nil
+    return false
+end
+
+local claimToken = 0
+
+-- emergency cleanup of all pending states
+local function ResetBusy()
+    pendingCraft, pendingComplete = nil, nil
+    craftSent = nil
+    preparedConcentration = nil
+    claimToken = claimToken + 1
+    actionLock = nil
+end
+
+local function ClaimOrComplete(e)
+    local o = e.order
+    local claimed = GetClaimed()
+    local prof = PQ.profession or CurrentProfession()
+    if not prof then
+        Say("Open your profession window first.")
+        return
+    end
+    if claimed and SameID(claimed.orderID, o.orderID) then
+        pendingComplete = o.orderID
+        Lock(6)
+        C_CraftingOrders.FulfillOrder(o.orderID, "", prof)
+        return
+    end
+    if claimed then
+        Say("You already have an order claimed. Complete or release it first.")
+        return
+    end
+    pendingCraft = e
+    local db = DB()
+    db.pinnedClaimedOrderID = tostring(o.orderID)
+    for i, entry in ipairs(orders) do
+        if SameID(entry.order.orderID, o.orderID) then
+            db.pinnedClaimedOrderPosition = i
+            break
+        end
+    end
+    preparedConcentration = nil
+    claimToken = claimToken + 1
+    local token = claimToken
+    local id = o.orderID
+    Lock(6)
+    C_CraftingOrders.ClaimOrder(id, prof)
+    C_Timer.After(5, function()
+        if token ~= claimToken then return end
+        if not (pendingCraft and SameID(pendingCraft.order.orderID, id)) then return end
+        local now = GetClaimed()
+        pendingCraft = nil
+        Unlock()
+        if now and SameID(now.orderID, id) then
+            if PQ:IsShown() then PQ:Refresh() end
+            return
+        end
+        DB().pinnedClaimedOrderID = nil
+        DB().pinnedClaimedOrderPosition = nil
+        SortOrders()
+        if PQ:IsShown() then PQ:Refresh() end
+        Say("The game did not answer the claim. Reopen the profession window or /reload, then try again.")
+    end)
+end
+
+local function ConcentrationSetupKey(e)
+    local reagents = {}
+    for _, info in ipairs(e.operationInfos or e.craftInfos or {}) do
+        local reagent = info.reagent or {}
+        reagents[#reagents + 1] = table.concat({ tostring(info.dataSlotIndex),
+            tostring(reagent.itemID), tostring(reagent.currencyID), tostring(info.quantity) }, ":")
+    end
+    table.sort(reagents)
+    return table.concat({ tostring(e.order.orderID), tostring(e.order.spellID),
+        tostring(e.minQ), tostring(e.concentrationCost), tostring(e.concentrationCurrencyID),
+        table.concat(reagents, ",") }, "|")
+end
+
+local function ConcentrationPrepared(e)
+    return preparedConcentration == ConcentrationSetupKey(e)
+end
+
+local function PrepareConcentration(e, claimed)
+    if not claimed or not SameID(claimed.orderID, e.order.orderID) then return end
+    if ConcMode() == "off" or not e.useConcentration or e.qualityOK == false or e.qualityKnown == false then return end
+    local cost = tonumber(e.concentrationCost)
+    local balance = ConcentrationBalance(e.concentrationCurrencyID)
+    if not cost or not balance or balance < cost then
+        Say("Not enough concentration, or the balance could not be read. Click Refresh.")
+        return
+    end
+    -- This click only enables concentration. The following Create click spends it.
+    preparedConcentration = ConcentrationSetupKey(e)
+    PQ:Refresh()
+end
+
+local lastCraftClick = 0
+local function DirectCraft(e, claimed)
+    if GetTime() - lastCraftClick < 1.0 then return end
+    if not claimed or not SameID(claimed.orderID, e.order.orderID) then return end
+    if e.learned == false then
+        Say("You have not learned this recipe.")
+        return
+    end
+    if e.qualityKnown == false or e.qualityOK == false then
+        Say("Your current setup cannot reach the required quality"
+            .. (e.minQ and (" Q" .. e.minQ) or "") .. ".")
+        return
+    end
+    local missing = {}
+    for _, m in ipairs(e.mats or {}) do
+        local have = ItemCount(m.itemID)
+        if have < m.need then
+            missing[#missing + 1] = (ItemName(m.itemID) or m.itemID) .. TierTag(m.itemID) .. " " .. have .. "/" .. m.need
+        end
+    end
+    if #missing > 0 then
+        Say("Missing materials: " .. table.concat(missing, ", ") .. ".")
+        return
+    end
+    local o = claimed
+    local orderID = o.orderID
+    local conc = e.useConcentration and true or false
+    if conc and (ConcMode() == "off" or not ConcentrationPrepared(e)) then
+        preparedConcentration = nil
+        Say("Click Add Conc to enable concentration before creating this order.")
+        PQ:Refresh()
+        return
+    end
+    if e.minQ > 1 then
+        local op = OperationInfo(o.spellID, e.operationInfos or e.craftInfos, orderID, conc, e.isRecraft)
+        local quality = OperationQuality(op)
+        local balance = conc and ConcentrationBalance(op and op.concentrationCurrencyID)
+        if not quality or quality < e.minQ or (conc and
+            (not op.concentrationCost or not balance or balance < op.concentrationCost
+                or op.concentrationCost ~= e.concentrationCost)) then
+            preparedConcentration = nil
+            planCache[tostring(orderID)] = nil
+            Say("Quality or concentration changed. Updating the order before crafting.")
+            Rebuild()
+            return
+        end
+    end
+    lastCraftClick = GetTime()
+    local isRecraft = o.isRecraft or e.isRecraft or o.outputItemGUID ~= nil
+    if isRecraft then
+        local guid = o.outputItemGUID
+        if not guid and e.order then guid = e.order.outputItemGUID end
+        if not guid then
+            Say("This recraft order cannot be completed from the list. Use the Blizzard order view instead.")
+            return
+        end
+        Lock(10)
+        craftSent = tostring(orderID)
+        C_TradeSkillUI.RecraftRecipeForOrder(orderID, guid, e.craftInfos, nil, conc)
+        return
+    end
+    Lock(10)
+    craftSent = tostring(orderID)
+    C_TradeSkillUI.CraftRecipe(o.spellID, 1, e.craftInfos, nil, orderID, conc)
+end
+
+-- Craft from Blizzard's own window: mark the order being crafted (hooksecurefunc does not taint)
+pcall(hooksecurefunc, C_TradeSkillUI, "CraftRecipe", function(spellID, numCasts, reagents, recipeLevel, orderID)
+    if orderID then craftSent = tostring(orderID) end
+end)
+pcall(hooksecurefunc, C_TradeSkillUI, "RecraftRecipeForOrder", function(orderID)
+    if orderID then craftSent = tostring(orderID) end
+end)
+
+-- Back: release the claimed order (same as "Cancel Order" in Blizzard's window) so you can return to the list
+local function ReleaseClaimed(e)
+    if not e or IsLocked() then return end
+    local claimed = GetClaimed()
+    if not (claimed and SameID(claimed.orderID, e.order.orderID)) then return end
+    local prof = PQ.profession or CurrentProfession()
+    if not prof then
+        Say("Open your profession window first.")
+        return
+    end
+    if not C_CraftingOrders.ReleaseOrder then
+        Say("Releasing orders is not supported by this game version.")
+        return
+    end
+    Lock(6)
+    craftSent = nil
+    preparedConcentration = nil
+    crafted[tostring(claimed.orderID)] = nil
+    C_CraftingOrders.ReleaseOrder(claimed.orderID, prof)
+    -- safety net if the response event never arrives
+    C_Timer.After(2, function()
+        Unlock()
+        wipe(planCache)
+        if PQ:IsShown() then PQ:Request() end
+    end)
+end
+
+-- Only these states are clickable; everything else (Working / Wait / Busy / Quality) is greyed out.
+local ACTIONABLE = { Claim = true, Create = true, ["Add Conc"] = true, Confirm = true, Complete = true }
+local function ApplyButtonState(btn, state)
+    if btn:GetText() ~= state then btn:SetText(state) end
+    if not InCombatLockdown() then
+        local want = ACTIONABLE[state] == true
+        if btn:IsEnabled() ~= want then btn:SetEnabled(want) end
+    end
+end
+
+local function StateOf(e, claimed)
+    local workingID = craftSent or pendingComplete or (pendingCraft and pendingCraft.order and pendingCraft.order.orderID)
+    if workingID and SameID(workingID, e.order.orderID) then return "Working..." end
+    if IsLocked() then return "Wait" end
+    local mine = claimed and SameID(claimed.orderID, e.order.orderID)
+    if not mine then
+        if claimed then return "Busy" end
+        if e.learned == false then return "Unlearned" end
+        return "Claim"
+    end
+    if FindConfirmButton() then return "Confirm" end
+    local ov = OrderViewFrame()
+    local completeShown = OrderViewShowsOrder(ov, e.order) and ov.CompleteOrderButton and ov.CompleteOrderButton:IsVisible()
+    if claimed.isFulfillable or crafted[tostring(claimed.orderID)] or completeShown then return "Complete" end
+    if e.qualityKnown == false then return "Q?" end
+    if e.qualityOK == false then return "Quality" end
+    if e.useConcentration and not ConcentrationPrepared(e) then return "Add Conc" end
+    return "Create"
+end
+
+local function HasMaterialsNow(e)
+    for _, material in ipairs(e.mats or {}) do
+        if ItemCount(material.itemID) < material.need then return false end
+    end
+    return true
+end
+
+local function FindEntryForClaimed(claimed)
+    if not claimed then return nil end
+    for _, e in ipairs(orders) do
+        if SameID(e.order.orderID, claimed.orderID) then return e end
+    end
+end
+
+local function PerformOrderAction(button, e, mouseButton)
+    button:SetAttribute("clickbutton", nil)
+    if not e or InCombatLockdown() then return end
+    if IsLocked() then return end
+    local claimed = GetClaimed()
+    local state = StateOf(e, claimed)
+    local mine = claimed and SameID(claimed.orderID, e.order.orderID)
+    if state == "Claim" or state == "Complete" or (mine and mouseButton == "RightButton") then
+        ClaimOrComplete(e)
+    elseif state == "Add Conc" then
+        PrepareConcentration(e, claimed)
+    elseif state == "Create" then
+        DirectCraft(e, claimed)
+    elseif state == "Confirm" then
+        button:SetAttribute("clickbutton", FindConfirmButton())
+    elseif state == "Quality" or state == "Unlearned" then
+        if e.learned == false then
+            Say("You have not learned this recipe.")
+        else
+            Say("You cannot reach the required quality (Q" .. tostring(e.minQ) .. ").")
+        end
+    elseif state == "Busy" then
+        Say("Finish the order you have already claimed first.")
+    end
+end
+
+-- ---------- UI ----------
+PQ:SetSize(800, 562)
+PQ:SetPoint("CENTER")
+PQ:EnableMouse(false)
+for _, region in ipairs(templateRegions) do region:Hide() end
+for _, child in ipairs(templateChildren) do child:Hide() end
+
+local function HideOwnedTooltip(owner)
+    if GameTooltip:IsOwned(owner) then GameTooltip:Hide() end
+end
+
+local function SetQueueTooltip(widget, show)
+    widget:SetScript("OnEnter", function(self)
+        if DB().showTooltips == true then show(self) end
+    end)
+    widget:SetScript("OnLeave", HideOwnedTooltip)
+end
+
+local X = { name = 12, mat = 256, result = 380, profit = 474, btn = 590 }
+
+local cols = {
+    { "Name", "name", X.name, X.mat - X.name },
+    { "Materials", "materials", X.mat, X.result - X.mat },
+    { "Rewards", "rewards", X.result, X.profit - X.result },
+    { "Profit", "profit", X.profit, X.btn - X.profit },
+}
+PQ.sortHeaderButtons = {}
+local statusHeader = PQ:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+local statusColumn = CreateFrame("Button", nil, PQ, "ColumnDisplayButtonShortTemplate")
+statusColumn:SetPoint("TOPLEFT", X.btn, -36)
+statusColumn:SetSize(772 - X.btn, 22)
+statusColumn:EnableMouse(false)
+for _, region in ipairs({ statusColumn:GetRegions() }) do region:Hide() end
+statusHeader:SetParent(statusColumn)
+statusHeader:SetPoint("LEFT", statusColumn, "LEFT", 10, 0)
+statusHeader:SetText("Status")
+statusHeader:SetTextColor(1, .82, 0)
+local function UpdateSortHeaders()
+    local db = DB()
+    for _, c in ipairs(cols) do
+        c.button.text:SetText(c[1])
+        local arrow = c.button.sortArrow
+        if db.orderSortColumn == c[2] then
+            -- Use the game's sort-arrow art instead of Unicode glyphs, which
+            -- the WoW font renders as a square on some clients.
+            arrow:ClearAllPoints()
+            arrow:SetPoint("LEFT", c.button.text, "RIGHT", 3, -2)
+            if db.orderSortDescending then
+                arrow:SetTexCoord(0, 0.5625, 1, 0)
+            else
+                arrow:SetTexCoord(0, 0.5625, 0, 1)
+            end
+            arrow:Show()
+        else
+            arrow:Hide()
+        end
+    end
+end
+for _, c in ipairs(cols) do
+    local sortKey = c[2]
+    local button = CreateFrame("Button", nil, PQ, "ColumnDisplayButtonShortTemplate")
+    button:SetPoint("TOPLEFT", c[3], -36)
+    button:SetSize(c[4], 22)
+    local highlight = button:GetHighlightTexture()
+    for _, region in ipairs({ button:GetRegions() }) do
+        if region ~= highlight then region:Hide() end
+    end
+    if highlight and highlight.SetTextureSliceMargins then highlight:SetTextureSliceMargins(15, 0, 15, 0) end
+    local fs = button:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    fs:SetPoint("LEFT", 10, 0)
+    fs:SetTextColor(1, .82, 0)
+    button.text = fs
+    local sortArrow = button:CreateTexture(nil, "OVERLAY")
+    sortArrow:SetTexture("Interface\\Buttons\\UI-SortArrow")
+    sortArrow:SetSize(9, 8)
+    sortArrow:Hide()
+    button.sortArrow = sortArrow
+    button:SetScript("OnClick", function()
+        local db = DB()
+        if db.orderSortColumn == sortKey then
+            db.orderSortDescending = not db.orderSortDescending
+        else
+            db.orderSortColumn = sortKey
+            db.orderSortDescending = SORT_COLUMNS[sortKey].descending
+        end
+        SortOrders()
+        UpdateSortHeaders()
+        PQ:Refresh()
+    end)
+    c.button = button
+    PQ.sortHeaderButtons[c[2]] = button
+end
+UpdateSortHeaders()
+
+local scroll = CreateFrame("ScrollFrame", nil, PQ, "FauxScrollFrameTemplate")
+scroll:SetPoint("TOPLEFT", 6, -64)
+scroll:SetPoint("BOTTOMRIGHT", -28, 8)
+scroll:SetScript("OnVerticalScroll", function(self, off)
+    FauxScrollFrame_OnVerticalScroll(self, off, ROW_H, function() PQ:Refresh() end)
+end)
+
+for i = 1, VISIBLE do
+    local r = CreateFrame("Frame", nil, PQ)
+    r:SetSize(770, ROW_H)
+    r:SetPoint("TOPLEFT", 8, -64 - (i - 1) * ROW_H)
+    local function fs(x, w, just)
+        local f = r:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        f:SetPoint("LEFT", x, 0); f:SetWidth(w); f:SetJustifyH(just or "LEFT"); f:SetWordWrap(false)
+        return f
+    end
+    r.name = fs(X.name, 280)
+    r.itemIcon = r:CreateTexture(nil, "ARTWORK")
+    r.itemIcon:SetSize(22, 22)
+    r.itemIcon:SetPoint("LEFT", X.name, 0)
+    r.itemHit = CreateFrame("Frame", nil, r)
+    r.itemHit:SetPoint("LEFT", X.name, 0)
+    r.itemHit:SetSize(X.mat - X.name - 8, ROW_H)
+    r.itemHit:EnableMouse(true)
+    SetQueueTooltip(r.itemHit, function(self)
+        local e = r.entry
+        if not e then return end
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        if e.outputLink then
+            GameTooltip:SetHyperlink(e.outputLink)
+        elseif e.outputItemID then
+            GameTooltip:SetItemByID(e.outputItemID)
+        else
+            GameTooltip:SetText(e.name)
+        end
+        GameTooltip:Show()
+    end)
+    r.profit, r.mat = fs(X.profit, 112), fs(X.mat, 82)
+    r.matIcons = {}
+    for k = 1, 5 do
+        local ic = CreateFrame("Frame", nil, r)
+        ic:SetSize(20, 20); ic:SetPoint("LEFT", X.mat + 4 + (k - 1) * 23, 0)
+        ic.tex = ic:CreateTexture(nil, "ARTWORK"); ic.tex:SetAllPoints()
+        ic.cnt = ic:CreateFontString(nil, "OVERLAY", "NumberFontNormalSmall")
+        ic.cnt:SetPoint("BOTTOMRIGHT", 2, -1)
+        ic:EnableMouse(true)
+        SetQueueTooltip(ic, function(self)
+            local m = self.data; if not m then return end
+            GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+            GameTooltip:SetItemByID(m.itemID)
+            local ok = m.have >= m.need
+            GameTooltip:AddLine("Have " .. m.have .. " / need " .. m.need, ok and .3 or 1, ok and 1 or .3, .3)
+            GameTooltip:Show()
+        end)
+        ic:Hide()
+        r.matIcons[k] = ic
+    end
+    r.icons = {}
+    for k = 1, 4 do
+        local ic = CreateFrame("Frame", nil, r)
+        ic:SetSize(18, 18); ic:SetPoint("LEFT", X.result + (k - 1) * 21, 0)
+        ic.tex = ic:CreateTexture(nil, "ARTWORK"); ic.tex:SetAllPoints()
+        ic.cnt = ic:CreateFontString(nil, "OVERLAY", "NumberFontNormalSmall")
+        ic.cnt:SetPoint("BOTTOMRIGHT", 1, 0)
+        ic:EnableMouse(true)
+        SetQueueTooltip(ic, function(self)
+            local d = self.data; if not d then return end
+            GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+            if d.link then GameTooltip:SetHyperlink(d.link)
+            elseif d.itemID then GameTooltip:SetItemByID(d.itemID)
+            elseif d.currencyID then GameTooltip:SetCurrencyByID(d.currencyID) end
+            if d.firstCraft then GameTooltip:AddLine("First craft Moxie", 0.6, 0.8, 1) end
+            GameTooltip:Show()
+        end)
+        ic:Hide()
+        r.icons[k] = ic
+    end
+    r.btn = CreateFrame("Button", nil, r, "SecureActionButtonTemplate, UIPanelButtonTemplate")
+    r.btn:SetSize(80, 20); r.btn:SetPoint("LEFT", X.btn, 0)
+    r.btn:RegisterForClicks(GetCVarBool("ActionButtonUseKeyDown") and "AnyDown" or "AnyUp")
+    r.btn:SetAttribute("type", "click")
+    r.btn:SetScript("PreClick", function(self, mouseButton)
+        PerformOrderAction(self, r.entry, mouseButton)
+    end)
+    SetQueueTooltip(r.btn, function(self)
+        local e = r.entry
+        if not e then return end
+        local claimed = GetClaimed()
+        local state = StateOf(e, claimed)
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:SetText(state)
+        if state == "Claim" then
+            GameTooltip:AddLine("Left-click to claim this order. Then create it and complete it.", .8, .8, .8, true)
+        elseif state == "Add Conc" then
+            GameTooltip:AddLine("Enable concentration for this order. Then click Create to craft it.", .8, .8, .8, true)
+            GameTooltip:AddLine("Create will use " .. tostring(e.concentrationCost or "?") .. " concentration.", 1, .85, .4, true)
+        elseif state == "Create" then
+            GameTooltip:AddLine("Left-click to create this order.", .8, .8, .8, true)
+            if e.useConcentration then
+                GameTooltip:AddLine("Concentration enabled: " .. tostring(e.concentrationCost or "?") .. " points.", 1, .85, .4, true)
+            end
+        elseif state == "Confirm" then
+            GameTooltip:AddLine("Left-click to confirm the crafting prompt.", .8, .8, .8, true)
+        elseif state == "Complete" then
+            GameTooltip:AddLine("Left-click to complete and submit this order.", .8, .8, .8, true)
+            GameTooltip:AddLine("Right-click also completes this order.", .8, .8, .8, true)
+        elseif state == "Working..." then
+            GameTooltip:AddLine("The game is processing this order.", .8, .8, .8, true)
+        elseif state == "Wait" then
+            GameTooltip:AddLine("Wait for the previous action to finish.", .8, .8, .8, true)
+        elseif state == "Busy" then
+            GameTooltip:AddLine("Another order is already claimed. Complete or release it first.", .8, .8, .8, true)
+        elseif state == "Quality" then
+            if ConcMode() == "off" and e.reachQc and e.reachQc >= e.minQ then
+                GameTooltip:AddLine("Concentration is Off. Switch the Concentration button to Prefer to use it for this quality.", .8, .8, .8, true)
+            elseif e.reachQc and e.reachQc >= e.minQ then
+                local balance = ConcentrationBalance(e.concentrationCurrencyID)
+                GameTooltip:AddLine(("Required concentration: %s. Available for this recipe: %s."):format(
+                    tostring(e.concentrationCost), tostring(balance or "unknown")), .8, .8, .8, true)
+            else
+                GameTooltip:AddLine("The required quality cannot be reached with the current setup.", .8, .8, .8, true)
+            end
+            if e.concentrationReserved and e.concentrationOptionCost then
+                GameTooltip:AddLine("It needs " .. e.concentrationOptionCost .. " concentration, which went to orders with a higher return per point.", 1, .7, .2, true)
+            end
+        elseif state == "Q?" then
+            GameTooltip:AddLine("The required quality could not be verified, so crafting is disabled.", .8, .8, .8, true)
+        elseif state == "Unlearned" then
+            GameTooltip:AddLine("Learn this recipe before claiming the order.", .8, .8, .8, true)
+        end
+        GameTooltip:Show()
+    end)
+    r.back = CreateFrame("Button", nil, r, "UIPanelButtonTemplate")
+    r.back:SetSize(44, 20)
+    r.back:SetPoint("LEFT", X.btn + 84, 0)
+    r.back:SetText("Back")
+    r.back:SetScript("OnClick", function() ReleaseClaimed(r.entry) end)
+    SetQueueTooltip(r.back, function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:SetText("Back")
+        GameTooltip:AddLine("Release your claim and return this order to the available list.", .8, .8, .8, true)
+        GameTooltip:Show()
+    end)
+    r.back:Hide()
+    r:EnableMouse(true)
+    local function ToggleExcluded(_, mouseButton)
+        local e = r.entry
+        if mouseButton ~= "LeftButton" or not IsShiftKeyDown() or not e or e.learned == false then return end
+        e.excluded = not e.excluded
+        SetExcluded(e.order.orderID, e.excluded)
+        Rebuild()
+    end
+    r:SetScript("OnMouseUp", ToggleExcluded)
+    r.itemHit:SetScript("OnMouseUp", ToggleExcluded)
+    SetQueueTooltip(r, function(self)
+        local e = self.entry; if not e then return end
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        local profitPrefix = (e.unk or e.priceApprox) and "~" or ""
+        local materialPrefix = (e.materialUnk or e.materialPriceApprox) and "~" or ""
+        local rewardPrefix = (e.rewardUnk or e.rewardPriceApprox) and "~" or ""
+        local concentrationPrefix = (e.unk or e.priceApprox or e.concentrationShadowApprox) and "~" or ""
+        GameTooltip:AddLine(e.name)
+        if e.isRecraft then GameTooltip:AddLine("Recraft", 1, .8, .4) end
+        GameTooltip:AddDoubleLine("Patron", tostring(e.patron or "?"), 1, 1, 1, 1, 1, 1)
+        GameTooltip:AddDoubleLine("Commission", Money(e.commission), 1, 1, 1, 1, 1, 1)
+        GameTooltip:AddDoubleLine("Rewards value", rewardPrefix .. Money(e.reward), 1, 1, 1, 1, 1, 1)
+        GameTooltip:AddDoubleLine("Materials market value", materialPrefix .. Money(e.cost), 1, 1, 1, 1, 1, 1)
+        GameTooltip:AddDoubleLine("Estimated AH spend", materialPrefix .. Money(e.purchaseCost), 1, 1, 1, 1, 1, 1)
+        GameTooltip:AddDoubleLine("Estimated profit", profitPrefix .. Money(e.profit), 1, 1, 1, 1, 1, 1)
+        if e.concentrationOpportunityCost > 0 then
+            GameTooltip:AddDoubleLine("Concentration opportunity cost", concentrationPrefix .. Money(e.concentrationOpportunityCost), 1, 1, 1, 1, 1, 1)
+            if e.concentrationNetGain ~= nil then
+                GameTooltip:AddDoubleLine("Net value of concentration", concentrationPrefix .. Money(e.concentrationNetGain), 1, 1, 1, 1, 1, 1)
+            end
+        end
+        if e.priceAge ~= nil then
+            GameTooltip:AddLine("Oldest known Auctionator price: " .. e.priceAge .. " day(s).", .8, .8, .8, true)
+        end
+        if e.stalePrice then
+            GameTooltip:AddLine("At least one used price is " .. PRICE_STALE_AFTER_DAYS .. "+ days old; profit is approximate.", 1, .7, .2, true)
+            GameTooltip:AddLine("Run an Auctionator scan to refresh these prices.", .8, .8, .8, true)
+        end
+        if e.priceAgeUnknown then
+            GameTooltip:AddLine("Auctionator scan age is unavailable for at least one price.", 1, .7, .2, true)
+        end
+        GameTooltip:AddLine(" ")
+        if e.minQ > 1 then
+            GameTooltip:AddLine("Customer requires quality " .. e.minQ .. ".", 1, .6, .2, true)
+        end
+        if e.qualityKnown == false then
+            GameTooltip:AddLine("The required quality could not be verified, so this order will not be crafted.", 1, .4, .4, true)
+        elseif e.reachQ ~= nil then
+            GameTooltip:AddLine(string.format("Estimated quality with your current profession setup: %s; with concentration: %s", tostring(e.reachQ), tostring(e.reachQc)), .8, .8, .8, true)
+        end
+        if e.useConcentration then
+            GameTooltip:AddLine("The recommended quality setup uses " .. tostring(e.concentrationCost or "?") .. " concentration.", 1, .85, .4, true)
+            if e.concentrationMandatory then
+                GameTooltip:AddLine("Needed for the required quality; estimated order profit is " .. concentrationPrefix .. Money(e.concentrationBenefit or e.profit) .. ".", .8, .8, .8, true)
+            elseif e.concentrationBenefit and e.concentrationBenefit > 0 then
+                GameTooltip:AddLine("Estimated material-value savings versus no concentration: " .. Money(e.concentrationBenefit) .. ".", .8, .8, .8, true)
+            end
+            if e.concentrationShadowValue and e.concentrationShadowValue > 0 then
+                GameTooltip:AddLine("Value per point of the next best unused order: " .. concentrationPrefix .. Money(e.concentrationShadowValue) .. " per point.", .8, .8, .8, true)
+            end
+        elseif e.concentrationOptionCost then
+            if e.concentrationReserved then
+                if e.concentrationMandatory then
+                    GameTooltip:AddLine("Required quality needs " .. e.concentrationOptionCost .. " concentration, but orders with a higher return per point were preferred.", 1, .7, .2, true)
+                elseif e.concentrationBenefit and e.concentrationBenefit > 0 then
+                    GameTooltip:AddLine("It could save " .. Money(e.concentrationBenefit) .. " in material value, but concentration went to higher-return orders.", 1, .7, .2, true)
+                end
+            elseif e.unk then
+                GameTooltip:AddLine("Some prices are missing, so this concentration use cannot be ranked reliably.", .8, .8, .8, true)
+            elseif e.concentrationMandatory and e.concentrationBenefit and e.concentrationBenefit <= 0 then
+                GameTooltip:AddLine("This order is still estimated to lose money even with the required concentration.", .8, .8, .8, true)
+            elseif not e.concentrationMandatory and e.concentrationBenefit and e.concentrationBenefit <= 0 then
+                GameTooltip:AddLine("Concentration would not lower estimated material value, so it is saved for other orders.", .8, .8, .8, true)
+            elseif e.concentrationBenefit == nil then
+                GameTooltip:AddLine("Material prices are incomplete, so the value of concentration could not be estimated.", .8, .8, .8, true)
+            end
+        end
+        if not e.useConcentration and e.concentrationShadowValue and e.concentrationShadowValue > 0 then
+            GameTooltip:AddLine("Value per point of the next best unused order: " .. concentrationPrefix .. Money(e.concentrationShadowValue) .. " per point.", .8, .8, .8, true)
+        end
+        if e.learned == false then GameTooltip:AddLine("Recipe not learned.", 1, .3, .3) end
+        GameTooltip:AddLine("Materials (have / need):", 1, .82, 0)
+        GameTooltip:AddLine("Materials in your bags go to the most profitable orders first.", .7, .7, .7, true)
+        if #e.mats == 0 then GameTooltip:AddLine("all supplied by the patron", .5, 1, .5) end
+        for _, m in ipairs(e.mats) do
+            local ok = m.have >= m.need
+            GameTooltip:AddDoubleLine((ItemName(m.itemID) or m.itemID) .. TierTag(m.itemID), m.have .. " / " .. m.need,
+                1, 1, 1, ok and 0.3 or 1, ok and 1 or 0.3, 0.3)
+        end
+        if e.materialUnk then
+            GameTooltip:AddLine("Some material prices are missing; cost and profit use only prices currently available.", 1, .4, .4, true)
+        end
+        if e.rewardUnk then
+            GameTooltip:AddLine("Some reward prices are missing; profit uses only rewards with known prices.", 1, .4, .4, true)
+        end
+        GameTooltip:AddLine(e.excluded and "Shift-click to include this order." or "Shift-click to exclude this order.", .5, .8, 1, true)
+        GameTooltip:Show()
+    end)
+    rows[i] = r
+end
+
+function PQ:Refresh()
+    if InCombatLockdown() then
+        self.dirty = true
+        return
+    end
+    wipe(displayedOrders)
+    local hideUnlearned = DB().hideUnlearned == true
+    for _, e in ipairs(orders) do
+        if not (hideUnlearned and e.learned == false) then
+            displayedOrders[#displayedOrders + 1] = e
+        end
+    end
+    FauxScrollFrame_Update(scroll, #displayedOrders, VISIBLE, ROW_H)
+    local off = FauxScrollFrame_GetOffset(scroll)
+    local claimed = GetClaimed()
+    for i, r in ipairs(rows) do
+        local e = displayedOrders[i + off]
+        r.entry = e
+        if e then
+            r.name:SetText(e.name)
+            local showIcon = DB().showItemIcons ~= false and e.outputIcon ~= nil
+            r.itemIcon:SetShown(showIcon)
+            if showIcon then r.itemIcon:SetTexture(e.outputIcon) end
+            r.name:ClearAllPoints()
+            r.name:SetPoint("LEFT", showIcon and X.name + 28 or X.name, 0)
+            r.name:SetWidth(X.mat - X.name - (showIcon and 36 or 8))
+            local dim = e.excluded and 0.4 or 1
+            r.itemIcon:SetAlpha(dim)
+            for _, fsn in ipairs({ r.name, r.profit, r.mat }) do fsn:SetAlpha(dim) end
+            for _, ic in ipairs(r.icons) do ic:SetAlpha(dim) end
+            local estimatePrefix = (e.unk or e.priceApprox) and "~" or ""
+            local roi = ""
+            if e.cost > 0 and not e.unk then
+                local pct = e.profit / e.cost * 100
+                roi = string.format(" |cff%s(%d%%)|r", pct >= 0 and "80c080" or "c08080", pct)
+            end
+            r.profit:SetText(estimatePrefix .. Money(e.profit) .. roi)
+            for k, ic in ipairs(r.icons) do
+                local d = e.results and e.results[k]
+                if d and d.icon then
+                    ic.data = d; ic.tex:SetTexture(d.icon)
+                    ic.cnt:SetText((d.count and d.count > 1) and d.count or "")
+                    ic:Show()
+                else
+                    ic.data = nil; ic:Hide()
+                end
+            end
+            local missing = 0
+            for _, m in ipairs(e.mats or {}) do missing = missing + math.max(0, m.need - m.have) end
+            if #(e.mats or {}) == 0 then
+                r.mat:SetText("|cff40ff40Supplied|r")
+            elseif missing == 0 then
+                r.mat:SetText("|cff40ff40Have all|r")
+            else
+                r.mat:SetText("|cffff4040Missing " .. missing .. "|r")
+            end
+            local mats = e.mats or {}
+            r.mat:SetShown(#mats == 0)
+            for k, ic in ipairs(r.matIcons) do
+                local m = mats[k]
+                if m and m.itemID then
+                    local short = m.have < m.need
+                    ic.data = m
+                    ic.tex:SetTexture(C_Item.GetItemIconByID(m.itemID))
+                    ic.tex:SetDesaturated(short)
+                    ic.tex:SetVertexColor(1, short and .35 or 1, short and .35 or 1)
+                    ic.cnt:SetText(m.need)
+                    ic.cnt:SetTextColor(1, short and .25 or 1, short and .25 or 1)
+                    ic:SetAlpha(dim)
+                    ic:Show()
+                else
+                    ic.data = nil
+                    ic:Hide()
+                end
+            end
+            local state = StateOf(e, claimed)
+            ApplyButtonState(r.btn, state)
+            local mine = claimed and SameID(claimed.orderID, e.order.orderID)
+            r.back:SetShown(mine and state ~= "Complete" and state ~= "Wait" and state ~= "Working..." or false)
+            r:Show()
+        else
+            r:Hide()
+        end
+    end
+    UpdateSortHeaders()
+    if self.craftNextButton then
+        local claimed = GetClaimed()
+        local label = "Craft Next"
+        if claimed then
+            local current = FindEntryForClaimed(claimed)
+            if not current then
+                label = "Continue Order"
+            else
+                local state = StateOf(current, claimed)
+                if state == "Working..." then label = "Working..."
+                elseif state == "Complete" then label = "Complete Order"
+                elseif state == "Add Conc" then label = "Add Conc"
+                elseif state == "Create" then label = "Create Current"
+                elseif state == "Confirm" then label = "Confirm Current"
+                elseif state == "Wait" then label = "Working..."
+                else label = "Continue Order" end
+            end
+        elseif pendingCraft then
+            label = "Claiming..."
+        end
+        self.craftNextButton:SetText(label)
+    end
+end
+
+local craftNextButton = CreateFrame("Button", nil, PQ, "SecureActionButtonTemplate, UIPanelButtonTemplate")
+craftNextButton:SetSize(150, 22)
+craftNextButton:SetPoint("TOPRIGHT", PQ, "TOPRIGHT", -12, -8)
+craftNextButton:RegisterForClicks(GetCVarBool("ActionButtonUseKeyDown") and "AnyDown" or "AnyUp")
+craftNextButton:SetAttribute("type", "click")
+PQ.craftNextButton = craftNextButton
+craftNextButton:SetText("Craft Next")
+craftNextButton:SetScript("PreClick", function(self, mouseButton)
+    self:SetAttribute("clickbutton", nil)
+    if InCombatLockdown() or IsLocked() then return end
+    local claimed = GetClaimed()
+    local entry = claimed and FindEntryForClaimed(claimed) or nil
+    if claimed and not entry then
+        self:SetAttribute("clickbutton", nil)
+        Say("Your claimed order is not in the list yet. Click Refresh and try again.")
+        return
+    end
+    if not claimed then
+        for _, candidate in ipairs(orders) do
+            if not candidate.excluded and candidate.learned ~= false and candidate.qualityOK ~= false
+                and HasMaterialsNow(candidate) then
+                entry = candidate
+                break
+            end
+        end
+    end
+    if not entry then
+        self:SetAttribute("clickbutton", nil)
+        Say("No order is ready to craft. Check for missing materials, required quality and excluded orders.")
+        return
+    end
+    PerformOrderAction(self, entry, mouseButton)
+end)
+SetQueueTooltip(craftNextButton, function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_TOP")
+    GameTooltip:SetText("Craft Next")
+    GameTooltip:AddLine("With no order claimed, claims the most profitable order you can craft right now.", .8, .8, .8, true)
+    GameTooltip:AddLine("Click through Claim, Create, and Complete. Orders using concentration have an Add Conc step before Create.", .8, .8, .8, true)
+    GameTooltip:Show()
+end)
+
+local b2 = CreateFrame("Button", nil, PQ, "UIPanelButtonTemplate")
+b2:SetSize(80, 22); b2:SetPoint("TOPRIGHT", PQ, "TOPRIGHT", -174, -8); b2:SetText("Refresh")
+b2:SetScript("OnClick", function() ResetBusy(); wipe(planCache); PQ:Request() end)
+-- ---------- expansion switch ----------
+local PATRON_EXPANSION_COUNT = 3
+
+local function ExpansionsWithOrders()
+    local list = {}
+    local infos = C_TradeSkillUI.GetChildProfessionInfos and C_TradeSkillUI.GetChildProfessionInfos() or {}
+    for _, info in ipairs(infos) do
+        if #list >= PATRON_EXPANSION_COUNT then break end
+        local hasOrders = not C_CraftingOrders.SkillLineHasOrders or C_CraftingOrders.SkillLineHasOrders(info.professionID)
+        if hasOrders then list[#list + 1] = info end
+    end
+    return list
+end
+
+local function IsSelectedExpansion(info)
+    local current = C_TradeSkillUI.GetChildProfessionInfo and C_TradeSkillUI.GetChildProfessionInfo()
+    return current ~= nil and current.professionID == info.professionID
+end
+
+local function SelectExpansion(info)
+    if IsSelectedExpansion(info) then return end
+    EventRegistry:TriggerEvent("Professions.SelectSkillLine", info)
+end
+
+local expansionDropdown = CreateFrame("DropdownButton", nil, PQ, "WowStyle1DropdownTemplate")
+expansionDropdown:SetPoint("TOPLEFT", PQ, "TOPLEFT", 12, -7)
+expansionDropdown:SetWidth(180)
+expansionDropdown:SetupMenu(function(_, rootDescription)
+    for _, info in ipairs(ExpansionsWithOrders()) do
+        rootDescription:CreateRadio(info.expansionName or info.professionName or tostring(info.professionID),
+            IsSelectedExpansion, SelectExpansion, info)
+    end
+end)
+
+EventRegistry:RegisterCallback("Professions.ProfessionSelected", function()
+    expansionDropdown:GenerateMenu()
+    if PQ:IsShown() and not InCombatLockdown() then
+        preparedConcentration = nil
+        wipe(planCache)
+        PQ:Request()
+    end
+end, expansionDropdown)
+
+
+-- ---------- embedded in the Patron tab ----------
+local body = CreateFrame("Frame", nil, PQ)
+body:SetAllPoints()
+body:EnableMouse(true)
+local bodyBg = body:CreateTexture(nil, "BACKGROUND", nil, -8)
+bodyBg:SetPoint("TOPLEFT", 3, -0.5)
+bodyBg:SetPoint("BOTTOMRIGHT", -4, 0)
+bodyBg:SetColorTexture(.06, .06, .06, .97)
+bodyBg:SetAtlas("auctionhouse-background-index", false)
+for _, child in ipairs({ PQ:GetChildren() }) do
+    if child ~= body and child ~= craftNextButton and not tContains(templateChildren, child) then
+        child:SetParent(body)
+    end
+end
+for _, region in ipairs({ PQ:GetRegions() }) do
+    if not tContains(templateRegions, region) then region:SetParent(body) end
+end
+
+-- ---------- settings panel ----------
+EventUtil.ContinueOnAddOnLoaded(ADDON, function()
+    local category = Settings.RegisterVerticalLayoutCategory(TITLE)
+
+    local function AddCheckbox(variable, name, tooltip, defaultValue, getValue, setValue)
+        local setting = Settings.RegisterProxySetting(category, variable, Settings.VarType.Boolean, name, defaultValue, getValue, setValue)
+        Settings.CreateCheckbox(category, setting, tooltip)
+    end
+
+    AddCheckbox("PATRONWORKBENCH_PROFIT_FILTER", "Profit filter",
+        "Negative-profit orders stay visible but are excluded from the plan.", true,
+        function() return DB().hideNonProfitable ~= false end,
+        function(value)
+            DB().hideNonProfitable = value
+            wipe(Ignored())
+            if PQ:IsShown() then Rebuild() end
+        end)
+    AddCheckbox("PATRONWORKBENCH_HIDE_UNLEARNED", "Hide unlearned recipes",
+        "Hide orders for recipes this character has not learned.", false,
+        function() return DB().hideUnlearned == true end,
+        function(value)
+            DB().hideUnlearned = value
+            if value then scroll:SetVerticalScroll(0) end
+            if PQ:IsShown() then PQ:Refresh() end
+        end)
+    AddCheckbox("PATRONWORKBENCH_CONCENTRATION", "Use concentration",
+        "Use concentration for the required quality or when it saves material cost. Off saves it for personal orders.", true,
+        function() return ConcMode() == "prefer" end,
+        function(value)
+            DB().concMode = value and "prefer" or "off"
+            preparedConcentration = nil
+            wipe(planCache)
+            if PQ:IsShown() then Rebuild() end
+        end)
+    AddCheckbox("PATRONWORKBENCH_ITEM_ICONS", "Show item icons",
+        "Show the crafted item's icon in front of its name.", true,
+        function() return DB().showItemIcons ~= false end,
+        function(value)
+            DB().showItemIcons = value
+            if PQ:IsShown() then PQ:Refresh() end
+        end)
+    AddCheckbox("PATRONWORKBENCH_TOOLTIPS", "Show tooltips",
+        "Show tooltips for the crafted item, the rewards, the order details and the buttons.", false,
+        function() return DB().showTooltips == true end,
+        function(value) DB().showTooltips = value end)
+
+    Settings.RegisterAddOnCategory(category)
+end)
+
+local patronOrderType = Enum.CraftingOrderType and Enum.CraftingOrderType.Npc or 3
+local selectedOrderType, viewingPatronOrder
+local blizzardListHidden = false
+local embedMode
+
+local function SetBlizzardListShown(browseFrame, shown)
+    for _, key in ipairs({ "OrderList", "SearchButton", "FavoritesSearchButton" }) do
+        local frame = browseFrame[key]
+        if frame then frame:SetShown(shown) end
+    end
+end
+
+local function UpdateEmbedding()
+    local pf = ProfessionsFrame
+    local page = pf and pf.OrdersPage
+    local bf = page and page.BrowseFrame
+    if not bf then return end
+    local ov = page.OrderView
+    local enabled = DB().embedDisabled ~= true
+    local pageShown = pf:IsShown() and page:IsShown()
+    local orderType = selectedOrderType or bf.orderType or page.orderType
+    local browsing = enabled and pageShown and bf:IsShown() and orderType == patronOrderType or false
+    local viewing = enabled and pageShown and ov and ov:IsShown() and viewingPatronOrder == true or false
+    if browsing ~= blizzardListHidden then
+        SetBlizzardListShown(bf, not browsing)
+        blizzardListHidden = browsing
+    end
+    if InCombatLockdown() then return end
+    local mode = browsing and "browse" or viewing and "order" or nil
+    if not mode then
+        embedMode = nil
+        if PQ:IsShown() then PQ:Hide() end
+        return
+    end
+    if mode ~= embedMode then
+        embedMode = mode
+        PQ:SetScale(pf:GetScale())
+        PQ:ClearAllPoints()
+        PQ:SetPoint("BOTTOMRIGHT", bf, "BOTTOMRIGHT", -2, 3)
+        body:SetShown(mode == "browse")
+        craftNextButton:ClearAllPoints()
+        if mode == "browse" then
+            craftNextButton:SetPoint("TOPRIGHT", PQ, "TOPRIGHT", -12, -8)
+        else
+            craftNextButton:SetPoint("BOTTOM", ov.OrderInfo or ov, "BOTTOM", 4, 50)
+        end
+    end
+    if not PQ:IsShown() then PQ:Show() end
+end
+
+local hooksInstalled = false
+local function InstallHooks()
+    local pf = ProfessionsFrame
+    local page = pf and pf.OrdersPage
+    if hooksInstalled or not (page and page.BrowseFrame) then return end
+    hooksInstalled = true
+    hooksecurefunc(page, "SetCraftingOrderType", function(_, orderType)
+        selectedOrderType = orderType
+        UpdateEmbedding()
+    end)
+    local ov = page.OrderView
+    if ov then
+        if ov.SetOrder then
+            hooksecurefunc(ov, "SetOrder", function(_, order)
+                viewingPatronOrder = order ~= nil and order.orderType == patronOrderType
+                UpdateEmbedding()
+            end)
+        end
+        ov:HookScript("OnShow", UpdateEmbedding)
+        ov:HookScript("OnHide", UpdateEmbedding)
+    end
+    page.BrowseFrame:HookScript("OnShow", UpdateEmbedding)
+    page.BrowseFrame:HookScript("OnHide", UpdateEmbedding)
+    page:HookScript("OnHide", UpdateEmbedding)
+    pf:HookScript("OnHide", UpdateEmbedding)
+end
+
+if EventUtil and EventUtil.ContinueOnAddOnLoaded then
+    EventUtil.ContinueOnAddOnLoaded("Blizzard_Professions", InstallHooks)
+end
+
+C_Timer.NewTicker(0.4, function()
+    InstallHooks()
+    UpdateEmbedding()
+end)
+
+C_Timer.NewTicker(0.2, function()
+    if not PQ:IsShown() then return end
+    if InCombatLockdown() then
+        PQ.dirty = true
+        return
+    end
+    local claimed = GetClaimed()
+    -- The game reports a claimed order a moment after Claim (and clears it a moment after Complete / Back).
+    -- Rebuild whenever the claimed order changes, otherwise its row can be missing while all others say Busy.
+    local cid = claimed and tostring(claimed.orderID) or false
+    -- at most one rebuild per second from here, so a flapping value can never cause a rebuild storm
+    if cid ~= PQ.lastClaimedID and GetTime() - (PQ.lastClaimRebuild or 0) >= 1 then
+        if cid then
+            planCache[cid] = nil
+        end
+        if PQ.lastClaimedID and PQ.lastClaimedID ~= false then
+            planCache[tostring(PQ.lastClaimedID)] = nil
+        end
+        PQ.lastClaimedID = cid
+        PQ.lastClaimRebuild = GetTime()
+        xpcall(Rebuild, geterrorhandler())   -- an error is reported but cannot stop the ticker
+        return
+    end
+    for _, r in ipairs(rows) do
+        if r.entry and r:IsShown() then
+            local t = StateOf(r.entry, claimed)
+            ApplyButtonState(r.btn, t)
+            local mine = claimed and SameID(claimed.orderID, r.entry.order.orderID)
+            r.back:SetShown(mine and t ~= "Complete" and t ~= "Wait" and t ~= "Working..." or false)
+        end
+    end
+end)
+
+-- ---------- events ----------
+PQ:RegisterEvent("CRAFTINGORDERS_CLAIM_ORDER_RESPONSE")
+PQ:RegisterEvent("CRAFTINGORDERS_FULFILL_ORDER_RESPONSE")
+PQ:RegisterEvent("CRAFTINGORDERS_CAN_REQUEST")
+PQ:RegisterEvent("BAG_UPDATE_DELAYED")
+PQ:RegisterEvent("GET_ITEM_INFO_RECEIVED")
+for _, ev in ipairs({
+    "CRAFTINGORDERS_CLAIMED_ORDER_UPDATED",
+    "CRAFTINGORDERS_CLAIMED_ORDER_REMOVED",
+    "CRAFTINGORDERS_RELEASE_ORDER_RESPONSE",
+    "CRAFTINGORDERS_CRAFT_ORDER_RESPONSE",
+    "TRADE_SKILL_ITEM_CRAFTED_RESULT",
+    "TRADE_SKILL_CRAFT_RESULT",
+    "NEW_RECIPE_LEARNED",
+    "CURRENCY_DISPLAY_UPDATE",
+    "PLAYER_REGEN_ENABLED",
+}) do
+    pcall(PQ.RegisterEvent, PQ, ev)
+end
+
+local rebuildScheduleToken = 0
+local function ScheduleRebuild(delay)
+    rebuildScheduleToken = rebuildScheduleToken + 1
+    local token = rebuildScheduleToken
+    C_Timer.After(delay or 0.2, function()
+        if token ~= rebuildScheduleToken then return end
+        if PQ:IsShown() then Rebuild() end
+    end)
+end
+
+local function NoteClaimed(result)
+    local e = pendingCraft
+    if not e then return end
+    local now = GetClaimed()
+    local okResult = (not Enum.CraftingOrderResult) or result == nil or result == Enum.CraftingOrderResult.Ok
+    if now and SameID(now.orderID, e.order.orderID) and okResult then
+        pendingCraft = nil
+        claimToken = claimToken + 1
+        if PQ:IsShown() then PQ:Refresh() end
+        return true
+    end
+    return false
+end
+
+PQ:SetScript("OnEvent", function(self, ev, a1, a2)
+    if ev == "PLAYER_REGEN_ENABLED" then
+        if self:IsShown() and self.dirty then
+            self.dirty = nil
+            ScheduleRebuild(0.1)
+        end
+        return
+    end
+    if ev == "CRAFTINGORDERS_CAN_REQUEST" then
+        canRequest = true
+        if self.pendingSend then
+            local fn = self.pendingSend
+            self.pendingSend = nil
+            fn()
+        end
+        return
+    end
+    if ev == "CRAFTINGORDERS_CLAIM_ORDER_RESPONSE" then
+        local result = a1
+        if type(a2) == "number" and Enum.CraftingOrderResult then
+            local function isResult(v)
+                if type(v) ~= "number" then return false end
+                for _, val in pairs(Enum.CraftingOrderResult) do
+                    if val == v then return true end
+                end
+            end
+            if not isResult(a1) and isResult(a2) then result = a2 end
+        end
+        Unlock()
+        if not NoteClaimed(result) then
+            if pendingCraft and result ~= nil and result ~= (Enum.CraftingOrderResult and Enum.CraftingOrderResult.Ok) then
+                Say("Could not claim the order (" .. ResultName(result) .. ").")
+            end
+            pendingCraft = nil
+            claimToken = claimToken + 1
+            if not GetClaimed() then
+                DB().pinnedClaimedOrderID = nil
+                DB().pinnedClaimedOrderPosition = nil
+                SortOrders()
+            end
+        end
+        if self:IsShown() then self:Refresh() end
+    elseif ev == "CRAFTINGORDERS_RELEASE_ORDER_RESPONSE" then
+        Unlock()
+        craftSent = nil
+        preparedConcentration = nil
+        wipe(planCache)
+        Rebuild()
+        C_Timer.After(0.5, function() if PQ:IsShown() then PQ:Request() end end)
+    elseif ev == "CRAFTINGORDERS_FULFILL_ORDER_RESPONSE" and a1 == Enum.CraftingOrderResult.Ok then
+        Unlock()
+        preparedConcentration = nil
+        local id = (type(a2) == "number" and a2) or pendingComplete
+        if id then done[tostring(id)] = true end
+        pendingComplete = nil
+        crafted[tostring(id)] = nil
+        craftSent = nil
+        planCache[tostring(id)] = nil
+        local removed = false
+        if id then
+            for i = #orders, 1, -1 do
+                if SameID(orders[i].order.orderID, id) then
+                    table.remove(orders, i)
+                    removed = true
+                    break
+                end
+            end
+        end
+        if removed then PQ:Refresh() else Rebuild() end
+        C_Timer.After(0.6, function() PQ:Request() end)
+    elseif ev == "CRAFTINGORDERS_FULFILL_ORDER_RESPONSE" then
+        Unlock()
+        Say("Could not complete the order (" .. ResultName(a1) .. "). Craft it with Create first.")
+        pendingComplete = nil
+        C_Timer.After(0.2, function() if PQ:IsShown() then PQ:Refresh() end end)
+    elseif ev == "CRAFTINGORDERS_CLAIMED_ORDER_REMOVED" then
+        preparedConcentration = nil
+        C_Timer.After(0.2, function() if PQ:IsShown() then PQ:Refresh() end end)
+    elseif ev == "CRAFTINGORDERS_CRAFT_ORDER_RESPONSE" and craftSent and SameID(a2, craftSent)
+        and a1 ~= Enum.CraftingOrderResult.Ok then
+        Unlock()
+        craftSent = nil
+        preparedConcentration = nil
+        wipe(planCache)
+        Say("Could not create the order (" .. ResultName(a1) .. ").")
+        if self:IsShown() then Rebuild() end
+    elseif self:IsShown() and (ev == "CRAFTINGORDERS_CLAIMED_ORDER_UPDATED" or ev == "TRADE_SKILL_ITEM_CRAFTED_RESULT" or ev == "TRADE_SKILL_CRAFT_RESULT") then
+        if ev ~= "CRAFTINGORDERS_CLAIMED_ORDER_UPDATED" then
+            Unlock()
+            local c = GetClaimed()
+            if c and craftSent and tostring(c.orderID) == craftSent then
+                crafted[tostring(c.orderID)] = true
+                craftSent = nil
+            end
+        end
+        C_Timer.After(0.3, function() if PQ:IsShown() then PQ:Refresh() end end)
+    elseif ev == "NEW_RECIPE_LEARNED" and self:IsShown() then
+        ScheduleRebuild(0.2)
+    elseif self:IsShown() and (ev == "BAG_UPDATE_DELAYED" or ev == "CURRENCY_DISPLAY_UPDATE") then
+        local claimed = GetClaimed()
+        local claimedID = claimed and tostring(claimed.orderID)
+        -- The completed-order response refreshes the queue once. Avoid rebuilding
+        -- the entire expensive plan while reagents/concentration update mid-craft.
+        if claimedID and (craftSent == claimedID or crafted[claimedID]) then return end
+        ScheduleRebuild(0.2)
+    elseif ev == "GET_ITEM_INFO_RECEIVED" and self:IsShown() then
+        self.dirty = true
+    end
+end)
+PQ:SetScript("OnUpdate", function(self)
+    if self.dirty and not InCombatLockdown() then self.dirty = nil; self:Refresh() end
+end)
+PQ:SetScript("OnShow", function() PQ:Request() end)
+
+local function PrintHelp()
+    Say("Commands:")
+    print("  /pwb - switch between Patron Workbench and the Blizzard patron list")
+    print("  /pwb reset - clear a stuck order state (Refresh does the same)")
+end
+
+SLASH_PATRONWORKBENCH1, SLASH_PATRONWORKBENCH2 = "/pwb", "/patronworkbench"
+SlashCmdList.PATRONWORKBENCH = function(msg)
+    msg = (msg or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    local cmd = msg:match("^(%S+)")
+    cmd = cmd and cmd:lower() or ""
+    if cmd == "help" then PrintHelp(); return end
+    if cmd == "reset" then
+        ResetBusy()
+        wipe(planCache)
+        Say("Stuck states cleared.")
+        if PQ:IsShown() then Rebuild() end
+        return
+    end
+    if cmd ~= "" then PrintHelp(); return end
+    if InCombatLockdown() then
+        Say("You can switch the patron list after combat.")
+        return
+    end
+    DB().embedDisabled = DB().embedDisabled ~= true
+    Say(DB().embedDisabled and "Showing the Blizzard patron list. Type /pwb to switch back." or "Showing Patron Workbench in the Patron tab.")
+    UpdateEmbedding()
+end

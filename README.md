@@ -1,2 +1,39 @@
-# patron-workbench
-Public repository of the Patron Workbench World of Warcraft add-on.
+# Patron Workbench
+
+A World of Warcraft addon that replaces the list in the **Patron** tab of the crafting orders with a sortable list built for crafting patron orders quickly.
+
+## Features
+
+- Each order shows the crafted item, required materials, rewards and estimated profit, sortable by column.
+- Materials you are missing are shown in red.
+- Claim, Create and Complete an order from its row, or use **Craft Next** for the most profitable order you can craft right now.
+- Switch the expansion of the patron orders directly from the list.
+- Concentration is planned across all orders, for the required quality or a lower material cost.
+- Prices come from [Auctionator](https://www.curseforge.com/wow/addons/auctionator) when it is installed.
+
+## Installation
+
+Copy the `PatronWorkbench` folder into `World of Warcraft/_retail_/Interface/AddOns` and restart the game.
+
+## Settings
+
+Press ESC, open **Options > AddOns > Patron Workbench**:
+
+- Profit filter
+- Hide unlearned recipes
+- Use concentration
+- Show item icons
+- Show tooltips
+
+## Commands
+
+- `/pwb` switches between Patron Workbench and the Blizzard patron list.
+- `/pwb reset` clears a stuck order state.
+
+## Bugs and ideas
+
+Please [open an issue](https://github.com/inxcitus/patron-workbench/issues). Include your game version, profession and, for a Lua error, the full error text (`/console scriptErrors 1` shows it).
+
+## Credits
+
+Based on PatronQueue by Rolandes-BurningBlade. Layout inspired by Patron Offers by foxlit.

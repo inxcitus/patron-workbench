@@ -1,0 +1,17 @@
+# Changelog
+
+## 1.0.0
+
+First release.
+
+- Replaces the list in the Patron tab of the crafting orders with its own list. The Public and Personal tabs stay unchanged.
+- Shows each order's crafted item, required materials, rewards and estimated profit, sortable by column.
+- Materials you are missing are shown in red.
+- Claim, Create and Complete an order from its row, or with Craft Next for the most profitable order you can craft right now.
+- Switch the expansion of the patron orders directly from the list.
+- Plans concentration across all orders for the required quality or lower material cost.
+- Uses Auctionator prices when Auctionator is installed.
+- Settings in Options > AddOns > Patron Workbench: profit filter, hide unlearned recipes, use concentration, item icons and tooltips.
+- `/pwb` switches back to the Blizzard patron list, `/pwb reset` clears a stuck order state.
+
+Based on PatronQueue by Rolandes-BurningBlade. Layout inspired by Patron Offers by foxlit.
