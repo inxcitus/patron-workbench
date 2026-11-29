@@ -1,0 +1,6 @@
+package-as: PatronWorkbench
+
+manual-changelog: CHANGELOG.md
+
+ignore:
+  - README.md

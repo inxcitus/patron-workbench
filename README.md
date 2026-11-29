@@ -13,7 +13,7 @@ A World of Warcraft addon that replaces the list in the **Patron** tab of the cr
 
 ## Installation
 
-Copy the `PatronWorkbench` folder into `World of Warcraft/_retail_/Interface/AddOns` and restart the game.
+Download the zip from the [latest release](https://github.com/inxcitus/patron-workbench/releases/latest), unpack it into `World of Warcraft/_retail_/Interface/AddOns` and restart the game.
 
 ## Settings
 

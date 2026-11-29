@@ -515,9 +515,7 @@ local function Analyze(order, sharedStock, concModeOverride)
 
     for _, slot in ipairs(schematic and schematic.reagentSlotSchematics or {}) do
         local kind = SlotKind(slot)
-        if isRecraft and kind == "basic" then
-            -- recraft does not take the basic materials again
-        elseif kind == "basic" then
+        if kind == "basic" and not isRecraft then
             local reagents = slot.reagents or {}
             local qty = slot.quantityRequired or 0
             local quality = #reagents > 1
@@ -577,8 +575,8 @@ local function Analyze(order, sharedStock, concModeOverride)
             end
             return entries
         end
-        local order, others = {}, {}
-        if reagents[tier] and reagents[tier].itemID then order[1] = tier end
+        local tierOrder, others = {}, {}
+        if reagents[tier] and reagents[tier].itemID then tierOrder[1] = tier end
         for t, rg in ipairs(reagents) do
             if t ~= tier and rg.itemID then others[#others + 1] = t end
         end
@@ -592,9 +590,9 @@ local function Analyze(order, sharedStock, concModeOverride)
                 return a < b
             end)
         end
-        for _, t in ipairs(others) do order[#order + 1] = t end
+        for _, t in ipairs(others) do tierOrder[#tierOrder + 1] = t end
         local take, buy, remaining = {}, {}, qty
-        for _, t in ipairs(order) do
+        for _, t in ipairs(tierOrder) do
             if remaining <= 0 then break end
             local have = stock[reagents[t].itemID]
             if have == nil then have = Available(reagents[t].itemID) end
@@ -603,7 +601,7 @@ local function Analyze(order, sharedStock, concModeOverride)
             stock[reagents[t].itemID] = have - use
         end
         if remaining > 0 then
-            local t = order[1] or tier
+            local t = tierOrder[1] or tier
             take[t] = (take[t] or 0) + remaining
             buy[t] = (buy[t] or 0) + remaining
         end
@@ -742,7 +740,7 @@ local function Analyze(order, sharedStock, concModeOverride)
                     local quality, op, cost, purchaseCost, missingPrice, infos = buildOp(choice, best.conc)
                     local reached = minQ <= 1 or (quality and quality >= minQ)
                     local affordable = (not best.conc) or CanAffordConcentration(op)
-                    local better = false
+                    local better
                     if missingPrice ~= best.unk then
                         better = not missingPrice
                     else
@@ -2290,7 +2288,7 @@ function PQ:Refresh()
     end
     UpdateSortHeaders()
     if self.craftNextButton then
-        local claimed = GetClaimed()
+        claimed = GetClaimed()
         local label = "Craft Next"
         if claimed then
             local current = FindEntryForClaimed(claimed)
