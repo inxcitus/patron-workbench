@@ -4,3 +4,4 @@ manual-changelog: CHANGELOG.md
 
 ignore:
   - README.md
+  - assets
