@@ -8,6 +8,7 @@
 ## IconTexture: Interface\Icons\INV_Hammer_20
 ## OptionalDeps: Auctionator
 ## SavedVariables: PatronWorkbenchDB
+## X-Website: https://github.com/inxcitus/patron-workbench
 ## X-Credits: Based on PatronQueue by Rolandes-BurningBlade. Layout inspired by Patron Offers by foxlit.
 ## X-Curse-Project-ID: 1839436
 

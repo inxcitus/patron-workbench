@@ -2,6 +2,8 @@
 
 A World of Warcraft addon that replaces the list in the **Patron** tab of the crafting orders with a sortable list built for crafting patron orders quickly.
 
+![The Patron tab with Patron Workbench](assets/Orders.png)
+
 ## Features
 
 - Each order shows the crafted item, required materials, rewards and estimated profit, sortable by column.
@@ -24,6 +26,8 @@ Press ESC, open **Options > AddOns > Patron Workbench**:
 - Use concentration
 - Show item icons
 - Show tooltips
+
+![The Patron Workbench settings](assets/Settings.png)
 
 ## Commands
 
