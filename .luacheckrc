@@ -12,6 +12,8 @@ globals = {
 }
 
 read_globals = {
+    "IsModifiedClick",
+    "HandleModifiedItemClick",
     "Auctionator",
     "CRAFTING_ORDER_FULFILL_OWN_REAGENTS_CONFIRM",
     "C_CraftingOrders",

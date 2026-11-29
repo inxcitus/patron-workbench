@@ -1964,6 +1964,17 @@ scroll:SetScript("OnVerticalScroll", function(self, off)
     FauxScrollFrame_OnVerticalScroll(self, off, ROW_H, function() PQ:Refresh() end)
 end)
 
+local function LinkItem(itemID, link, currencyID)
+    if not link and itemID then link = select(2, C_Item.GetItemInfo(itemID)) end
+    if not link and currencyID and C_CurrencyInfo.GetCurrencyLink then link = C_CurrencyInfo.GetCurrencyLink(currencyID) end
+    if link then HandleModifiedItemClick(link) end
+end
+
+local function OnIconClick(self)
+    local d = self.data
+    if d and IsModifiedClick() then LinkItem(d.itemID, d.link, d.currencyID) end
+end
+
 for i = 1, VISIBLE do
     local r = CreateFrame("Frame", nil, PQ)
     r:SetSize(770, ROW_H)
@@ -2011,6 +2022,7 @@ for i = 1, VISIBLE do
             GameTooltip:AddLine("Have " .. m.have .. " / need " .. m.need, ok and .3 or 1, ok and 1 or .3, .3)
             GameTooltip:Show()
         end)
+        ic:SetScript("OnMouseUp", OnIconClick)
         ic:Hide()
         r.matIcons[k] = ic
     end
@@ -2031,6 +2043,7 @@ for i = 1, VISIBLE do
             if d.firstCraft then GameTooltip:AddLine("First craft Moxie", 0.6, 0.8, 1) end
             GameTooltip:Show()
         end)
+        ic:SetScript("OnMouseUp", OnIconClick)
         ic:Hide()
         r.icons[k] = ic
     end
