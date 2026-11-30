@@ -2589,9 +2589,9 @@ EventUtil.ContinueOnAddOnLoaded(ADDON, function()
 end)
 
 local patronOrderType = Enum.CraftingOrderType and Enum.CraftingOrderType.Npc or 3
-local selectedOrderType, viewingPatronOrder
+local selectedOrderType
 local blizzardListHidden = false
-local embedMode
+local embedded = false
 
 local function SetBlizzardListShown(browseFrame, shown)
     for _, key in ipairs({ "OrderList", "SearchButton", "FavoritesSearchButton" }) do
@@ -2605,35 +2605,25 @@ local function UpdateEmbedding()
     local page = pf and pf.OrdersPage
     local bf = page and page.BrowseFrame
     if not bf then return end
-    local ov = page.OrderView
     local enabled = DB().embedDisabled ~= true
     local pageShown = pf:IsShown() and page:IsShown()
     local orderType = selectedOrderType or bf.orderType or page.orderType
     local browsing = enabled and pageShown and bf:IsShown() and orderType == patronOrderType or false
-    local viewing = enabled and pageShown and ov and ov:IsShown() and viewingPatronOrder == true or false
     if browsing ~= blizzardListHidden then
         SetBlizzardListShown(bf, not browsing)
         blizzardListHidden = browsing
     end
     if InCombatLockdown() then return end
-    local mode = browsing and "browse" or viewing and "order" or nil
-    if not mode then
-        embedMode = nil
+    if not browsing then
+        embedded = false
         if PQ:IsShown() then PQ:Hide() end
         return
     end
-    if mode ~= embedMode then
-        embedMode = mode
+    if not embedded then
+        embedded = true
         PQ:SetScale(pf:GetScale())
         PQ:ClearAllPoints()
         PQ:SetPoint("BOTTOMRIGHT", bf, "BOTTOMRIGHT", -2, 3)
-        body:SetShown(mode == "browse")
-        craftNextButton:ClearAllPoints()
-        if mode == "browse" then
-            craftNextButton:SetPoint("TOPRIGHT", PQ, "TOPRIGHT", -12, -8)
-        else
-            craftNextButton:SetPoint("BOTTOM", ov.OrderInfo or ov, "BOTTOM", 4, 50)
-        end
     end
     if not PQ:IsShown() then PQ:Show() end
 end
@@ -2650,12 +2640,6 @@ local function InstallHooks()
     end)
     local ov = page.OrderView
     if ov then
-        if ov.SetOrder then
-            hooksecurefunc(ov, "SetOrder", function(_, order)
-                viewingPatronOrder = order ~= nil and order.orderType == patronOrderType
-                UpdateEmbedding()
-            end)
-        end
         ov:HookScript("OnShow", UpdateEmbedding)
         ov:HookScript("OnHide", UpdateEmbedding)
     end

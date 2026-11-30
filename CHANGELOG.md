@@ -5,6 +5,7 @@
 - An order you do not have all materials for is grayed out.
 - Craft Next is only active while at least one order can actually be crafted.
 - Clicking an order opens it in the Blizzard order view.
+- Craft Next no longer appears in the Blizzard order view, where it covered the Blizzard buttons.
 - Orders are highlighted on hover, like the Blizzard order list.
 
 ## 1.0.0
