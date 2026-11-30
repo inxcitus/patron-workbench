@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.0
 
 - An order you do not have all materials for is grayed out.
 - Craft Next is only active while at least one order can actually be crafted.
