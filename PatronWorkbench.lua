@@ -1810,7 +1810,7 @@ pcall(hooksecurefunc, C_TradeSkillUI, "RecraftRecipeForOrder", function(orderID)
     if orderID then craftSent = tostring(orderID) end
 end)
 
--- Back: release the claimed order (same as "Cancel Order" in Blizzard's window) so you can return to the list
+-- Cancel Order: release the claimed order (same as "Cancel Order" in Blizzard's window) so you can return to the list
 local function ReleaseClaimed(e)
     if not e or IsLocked() then return end
     local claimed = GetClaimed()
@@ -1839,8 +1839,29 @@ end
 
 -- Only these states are clickable; everything else (Working / Wait / Busy / Quality) is greyed out.
 local ACTIONABLE = { Claim = true, Create = true, ["Add Conc"] = true, Confirm = true, Complete = true }
-local function ApplyButtonState(btn, state)
-    if btn:GetText() ~= state then btn:SetText(state) end
+local START_ORDER_LABEL = PROFESSIONS_START_ORDER or "Start Order"
+local CANCEL_ORDER_LABEL = PROFESSIONS_CRAFTER_RELEASE_ORDER or "Cancel Order"
+local COMPLETE_ORDER_LABEL = PROFESSIONS_COMPLETE_ORDER or "Complete Order"
+
+-- Same order as Blizzard's ProfessionsCrafterOrderViewMixin:UpdateCreateButton.
+local function CraftLabel(e)
+    local info = e and RecipeInfo(e.order.spellID)
+    if info and info.abilityVerb then return info.abilityVerb end
+    if info and info.alternateVerb then return info.alternateVerb end
+    if e and e.isRecraft then return PROFESSIONS_CRAFTING_RECRAFT or "Recraft" end
+    return CREATE_PROFESSION or "Create"
+end
+
+local function LabelOf(state, e)
+    if state == "Claim" then return START_ORDER_LABEL end
+    if state == "Create" then return CraftLabel(e) end
+    if state == "Complete" then return COMPLETE_ORDER_LABEL end
+    return state
+end
+
+local function ApplyButtonState(btn, state, label)
+    label = label or state
+    if btn:GetText() ~= label then btn:SetText(label) end
     if not InCombatLockdown() then
         local want = ACTIONABLE[state] == true
         if btn:IsEnabled() ~= want then btn:SetEnabled(want) end
@@ -1947,6 +1968,7 @@ local function SetQueueTooltip(widget, show)
 end
 
 local X = { name = 12, mat = 256, result = 380, profit = 474, btn = 590 }
+local STATUS_WIDTH = 770 - X.btn - 4
 
 local cols = {
     { "Name", "name", X.name, X.mat - X.name },
@@ -2143,14 +2165,14 @@ for i = 1, VISIBLE do
         local claimed = GetClaimed()
         local state = StateOf(e, claimed)
         GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-        GameTooltip:SetText(state)
+        GameTooltip:SetText(LabelOf(state, e))
         if state == "Claim" then
-            GameTooltip:AddLine("Left-click to claim this order. Then create it and complete it.", .8, .8, .8, true)
+            GameTooltip:AddLine("Left-click to start this order. Then craft it and complete it.", .8, .8, .8, true)
         elseif state == "Add Conc" then
-            GameTooltip:AddLine("Enable concentration for this order. Then click Create to craft it.", .8, .8, .8, true)
-            GameTooltip:AddLine("Create will use " .. tostring(e.concentrationCost or "?") .. " concentration.", 1, .85, .4, true)
+            GameTooltip:AddLine("Enable concentration for this order. Then click " .. CraftLabel(e) .. " to craft it.", .8, .8, .8, true)
+            GameTooltip:AddLine(CraftLabel(e) .. " will use " .. tostring(e.concentrationCost or "?") .. " concentration.", 1, .85, .4, true)
         elseif state == "Create" then
-            GameTooltip:AddLine("Left-click to create this order.", .8, .8, .8, true)
+            GameTooltip:AddLine("Left-click to craft this order.", .8, .8, .8, true)
             if e.useConcentration then
                 GameTooltip:AddLine("Concentration enabled: " .. tostring(e.concentrationCost or "?") .. " points.", 1, .85, .4, true)
             end
@@ -2186,13 +2208,13 @@ for i = 1, VISIBLE do
         GameTooltip:Show()
     end)
     r.back = CreateFrame("Button", nil, r, "UIPanelButtonTemplate")
-    r.back:SetSize(44, 20)
-    r.back:SetPoint("LEFT", X.btn + 84, 0)
-    r.back:SetText("Back")
+    r.back:SetHeight(20)
+    r.back:SetPoint("LEFT", r.btn, "RIGHT", 4, 0)
+    r.back:SetText(CANCEL_ORDER_LABEL)
     r.back:SetScript("OnClick", function() ReleaseClaimed(r.entry) end)
     SetQueueTooltip(r.back, function(self)
         GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-        GameTooltip:SetText("Back")
+        GameTooltip:SetText(CANCEL_ORDER_LABEL)
         GameTooltip:AddLine("Release your claim and return this order to the available list.", .8, .8, .8, true)
         GameTooltip:Show()
     end)
@@ -2399,9 +2421,16 @@ function PQ:Refresh()
                 end
             end
             local state = StateOf(e, claimed)
-            ApplyButtonState(r.btn, state)
+            ApplyButtonState(r.btn, state, LabelOf(state, e))
             local mine = claimed and SameID(claimed.orderID, e.order.orderID)
-            r.back:SetShown(mine and state ~= "Complete" and state ~= "Wait" and state ~= "Working..." or false)
+            local showBack = mine and state ~= "Complete" and state ~= "Wait" and state ~= "Working..." or false
+            local btnWidth = math.min(STATUS_WIDTH, math.max(72, r.btn:GetFontString():GetStringWidth() + 20))
+            r.btn:SetWidth(btnWidth)
+            if showBack then
+                local backWidth = r.back:GetFontString():GetStringWidth() + 20
+                r.back:SetWidth(math.max(40, math.min(backWidth, STATUS_WIDTH - btnWidth - 4)))
+            end
+            r.back:SetShown(showBack)
             r:Show()
         else
             r:Hide()
@@ -2418,9 +2447,9 @@ function PQ:Refresh()
             else
                 local state = StateOf(current, claimed)
                 if state == "Working..." then label = "Working..."
-                elseif state == "Complete" then label = "Complete Order"
+                elseif state == "Complete" then label = COMPLETE_ORDER_LABEL
                 elseif state == "Add Conc" then label = "Add Conc"
-                elseif state == "Create" then label = "Create Current"
+                elseif state == "Create" then label = CraftLabel(current)
                 elseif state == "Confirm" then label = "Confirm Current"
                 elseif state == "Wait" then label = "Working..."
                 else label = "Continue Order" end
@@ -2470,7 +2499,7 @@ SetQueueTooltip(craftNextButton, function(self)
     GameTooltip:SetOwner(self, "ANCHOR_TOP")
     GameTooltip:SetText("Craft Next")
     GameTooltip:AddLine("With no order claimed, claims the most profitable order you can craft right now.", .8, .8, .8, true)
-    GameTooltip:AddLine("Click through Claim, Create, and Complete. Orders using concentration have an Add Conc step before Create.", .8, .8, .8, true)
+    GameTooltip:AddLine("Click through " .. START_ORDER_LABEL .. ", " .. CraftLabel() .. " and " .. COMPLETE_ORDER_LABEL .. ". Orders using concentration have an Add Conc step first.", .8, .8, .8, true)
     GameTooltip:Show()
 end)
 
