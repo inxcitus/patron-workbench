@@ -15,6 +15,7 @@ read_globals = {
     "ChatFrameUtil",
     "Item",
     "IsModifiedClick",
+    "IsModifierKeyDown",
     "HandleModifiedItemClick",
     "Auctionator",
     "CRAFTING_ORDER_FULFILL_OWN_REAGENTS_CONFIRM",

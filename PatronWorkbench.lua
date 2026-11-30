@@ -1874,6 +1874,27 @@ local function HasMaterialsNow(e)
     return true
 end
 
+local function NextCraftableEntry()
+    for _, candidate in ipairs(orders) do
+        if not candidate.excluded and candidate.learned ~= false and candidate.qualityOK ~= false
+            and candidate.qualityKnown ~= false and HasMaterialsNow(candidate) then
+            return candidate
+        end
+    end
+end
+
+local function CanContinueClaimed(e, claimed)
+    local state = StateOf(e, claimed)
+    if state == "Complete" or state == "Confirm" then return true end
+    return (state == "Create" or state == "Add Conc") and HasMaterialsNow(e)
+end
+
+local function ViewOrderInBlizzardUI(e)
+    local page = ProfessionsFrame and ProfessionsFrame.OrdersPage
+    if not (e and page and page.ViewOrder) or InCombatLockdown() then return end
+    page:ViewOrder(e.order)
+end
+
 local function FindEntryForClaimed(claimed)
     if not claimed then return nil end
     for _, e in ipairs(orders) do
@@ -2177,15 +2198,20 @@ for i = 1, VISIBLE do
     end)
     r.back:Hide()
     r:EnableMouse(true)
-    local function ToggleExcluded(_, mouseButton)
+    local function OnRowClick(_, mouseButton)
         local e = r.entry
-        if mouseButton ~= "LeftButton" or not IsShiftKeyDown() or not e or e.learned == false then return end
-        e.excluded = not e.excluded
-        SetExcluded(e.order.orderID, e.excluded)
-        Rebuild()
+        if mouseButton ~= "LeftButton" or not e then return end
+        if IsShiftKeyDown() then
+            if e.learned == false then return end
+            e.excluded = not e.excluded
+            SetExcluded(e.order.orderID, e.excluded)
+            Rebuild()
+        elseif not IsModifierKeyDown() then
+            ViewOrderInBlizzardUI(e)
+        end
     end
-    r:SetScript("OnMouseUp", ToggleExcluded)
-    r.itemHit:SetScript("OnMouseUp", ToggleExcluded)
+    r:SetScript("OnMouseUp", OnRowClick)
+    r.itemHit:SetScript("OnMouseUp", OnRowClick)
     SetQueueTooltip(r, function(self)
         local e = self.entry; if not e then return end
         GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
@@ -2271,9 +2297,28 @@ for i = 1, VISIBLE do
         if e.rewardUnk then
             GameTooltip:AddLine("Some reward prices are missing; profit uses only rewards with known prices.", 1, .4, .4, true)
         end
+        GameTooltip:AddLine("Click to open this order.", .5, .8, 1, true)
         GameTooltip:AddLine(e.excluded and "Shift-click to include this order." or "Shift-click to exclude this order.", .5, .8, 1, true)
         GameTooltip:Show()
     end)
+    r.highlight = r:CreateTexture(nil, "OVERLAY")
+    r.highlight:SetAllPoints()
+    r.highlight:SetBlendMode("ADD")
+    if not r.highlight:SetAtlas("auctionhouse-ui-row-highlight") then
+        r.highlight:SetTexture("Interface\\QuestFrame\\UI-QuestTitleHighlight")
+    end
+    r.highlight:Hide()
+    local function UpdateHighlight()
+        r.highlight:SetShown(r.entry ~= nil and r:IsMouseOver())
+    end
+    for _, widget in ipairs({ r, r.itemHit, r.btn, r.back, unpack(r.matIcons) }) do
+        widget:HookScript("OnEnter", UpdateHighlight)
+        widget:HookScript("OnLeave", UpdateHighlight)
+    end
+    for _, widget in ipairs(r.icons) do
+        widget:HookScript("OnEnter", UpdateHighlight)
+        widget:HookScript("OnLeave", UpdateHighlight)
+    end
     rows[i] = r
 end
 
@@ -2303,8 +2348,11 @@ function PQ:Refresh()
             r.name:ClearAllPoints()
             r.name:SetPoint("LEFT", showIcon and X.name + 28 or X.name, 0)
             r.name:SetWidth(X.mat - X.name - (showIcon and 36 or 8))
-            local dim = e.excluded and 0.4 or 1
+            local missing = 0
+            for _, m in ipairs(e.mats or {}) do missing = missing + math.max(0, m.need - m.have) end
+            local dim = (e.excluded or missing > 0) and 0.4 or 1
             r.itemIcon:SetAlpha(dim)
+            r.itemIcon:SetDesaturated(missing > 0)
             for _, fsn in ipairs({ r.name, r.profit, r.mat }) do fsn:SetAlpha(dim) end
             for _, ic in ipairs(r.icons) do ic:SetAlpha(dim) end
             local estimatePrefix = (e.unk or e.priceApprox) and "~" or ""
@@ -2324,8 +2372,6 @@ function PQ:Refresh()
                     ic.data = nil; ic:Hide()
                 end
             end
-            local missing = 0
-            for _, m in ipairs(e.mats or {}) do missing = missing + math.max(0, m.need - m.have) end
             if #(e.mats or {}) == 0 then
                 r.mat:SetText("|cff40ff40Supplied|r")
             elseif missing == 0 then
@@ -2383,6 +2429,14 @@ function PQ:Refresh()
             label = "Claiming..."
         end
         self.craftNextButton:SetText(label)
+        local enabled
+        if claimed then
+            local current = FindEntryForClaimed(claimed)
+            enabled = current ~= nil and not IsLocked() and CanContinueClaimed(current, claimed)
+        else
+            enabled = not pendingCraft and not IsLocked() and NextCraftableEntry() ~= nil
+        end
+        if self.craftNextButton:IsEnabled() ~= enabled then self.craftNextButton:SetEnabled(enabled) end
     end
 end
 
@@ -2403,15 +2457,7 @@ craftNextButton:SetScript("PreClick", function(self, mouseButton)
         Say("Your claimed order is not in the list yet. Click Refresh and try again.")
         return
     end
-    if not claimed then
-        for _, candidate in ipairs(orders) do
-            if not candidate.excluded and candidate.learned ~= false and candidate.qualityOK ~= false
-                and HasMaterialsNow(candidate) then
-                entry = candidate
-                break
-            end
-        end
-    end
+    if not claimed then entry = NextCraftableEntry() end
     if not entry then
         self:SetAttribute("clickbutton", nil)
         Say("No order is ready to craft. Check for missing materials, required quality and excluded orders.")

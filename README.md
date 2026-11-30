@@ -7,8 +7,9 @@ A World of Warcraft addon that replaces the list in the **Patron** tab of the cr
 ## Features
 
 - Each order shows the crafted item, required materials, rewards and estimated profit, sortable by column.
-- Materials you are missing are shown in red.
-- Claim, Create and Complete an order from its row, or use **Craft Next** for the most profitable order you can craft right now.
+- Materials you are missing are shown in red, and an order you cannot craft with what is in your bags is grayed out.
+- Click an order to open it in the Blizzard order view.
+- Claim, Create and Complete an order from its row, or use **Craft Next** for the most profitable order you can craft right now. Craft Next is only active while at least one order has all its materials.
 - Switch the expansion of the patron orders directly from the list.
 - Concentration is planned across all orders, for the required quality or a lower material cost.
 - Prices come from [Auctionator](https://www.curseforge.com/wow/addons/auctionator) when it is installed.
