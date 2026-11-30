@@ -8,6 +8,7 @@
 - Craft Next no longer appears in the Blizzard order view, where it covered the Blizzard buttons.
 - Orders are highlighted on hover, like the Blizzard order list.
 - The row buttons use the Blizzard names in your game language: Start Order, the recipe's craft verb (such as Craft), Cancel Order and Complete Order.
+- Craft Next and the row buttons stay disabled until the game has handed over the started order, so a fast second click no longer starts the order again.
 
 ## 1.0.0
 

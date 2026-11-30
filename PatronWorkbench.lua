@@ -2788,6 +2788,11 @@ PQ:SetScript("OnEvent", function(self, ev, a1, a2)
             end
             if not isResult(a1) and isResult(a2) then result = a2 end
         end
+        local okResult = (not Enum.CraftingOrderResult) or result == nil or result == Enum.CraftingOrderResult.Ok
+        if pendingCraft and okResult and not GetClaimed() then
+            -- Claimed on the server, but GetClaimedOrder only returns it with CLAIMED_ORDER_ADDED.
+            return
+        end
         Unlock()
         if not NoteClaimed(result) then
             if pendingCraft and result ~= nil and result ~= (Enum.CraftingOrderResult and Enum.CraftingOrderResult.Ok) then
@@ -2835,6 +2840,8 @@ PQ:SetScript("OnEvent", function(self, ev, a1, a2)
         Say("Could not complete the order (" .. ResultName(a1) .. "). Craft it with Create first.")
         pendingComplete = nil
         C_Timer.After(0.2, function() if PQ:IsShown() then PQ:Refresh() end end)
+    elseif ev == "CRAFTINGORDERS_CLAIMED_ORDER_ADDED" then
+        if pendingCraft and NoteClaimed() then Unlock() end
     elseif ev == "CRAFTINGORDERS_CLAIMED_ORDER_REMOVED" then
         preparedConcentration = nil
         C_Timer.After(0.2, function() if PQ:IsShown() then PQ:Refresh() end end)
@@ -2847,7 +2854,9 @@ PQ:SetScript("OnEvent", function(self, ev, a1, a2)
         Say("Could not create the order (" .. ResultName(a1) .. ").")
         if self:IsShown() then Rebuild() end
     elseif self:IsShown() and (ev == "CRAFTINGORDERS_CLAIMED_ORDER_UPDATED" or ev == "TRADE_SKILL_ITEM_CRAFTED_RESULT" or ev == "TRADE_SKILL_CRAFT_RESULT") then
-        if ev ~= "CRAFTINGORDERS_CLAIMED_ORDER_UPDATED" then
+        if ev == "CRAFTINGORDERS_CLAIMED_ORDER_UPDATED" then
+            if pendingCraft and NoteClaimed() then Unlock() end
+        else
             Unlock()
             local c = GetClaimed()
             if c and craftSent and tostring(c.orderID) == craftSent then
