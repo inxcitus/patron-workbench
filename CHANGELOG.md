@@ -4,6 +4,7 @@
 
 - The cast bar is no longer hidden behind the order list when crafting the first order.
 - A craft interrupted by moving no longer leaves the order on Working until Refresh is clicked.
+- More space between the Materials and Rewards columns.
 
 ## 1.1.1
 

@@ -1967,7 +1967,7 @@ local function SetQueueTooltip(widget, show)
     widget:SetScript("OnLeave", HideOwnedTooltip)
 end
 
-local X = { name = 12, mat = 256, result = 380, profit = 474, btn = 590 }
+local X = { name = 12, mat = 236, result = 380, profit = 474, btn = 590 }
 local STATUS_WIDTH = 770 - X.btn - 4
 
 local cols = {
