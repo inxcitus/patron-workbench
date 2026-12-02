@@ -4,6 +4,7 @@ local CALLER = ADDON
 local function Say(text) print("|cff00ccff" .. TITLE .. "|r: " .. text) end
 local PQ = CreateFrame("Frame", "PatronWorkbenchFrame", UIParent, "BasicFrameTemplateWithInset")
 PQ:Hide()
+PQ:SetFrameStrata("HIGH")
 local templateRegions = { PQ:GetRegions() }
 local templateChildren = { PQ:GetChildren() }
 
@@ -2650,8 +2651,6 @@ local function UpdateEmbedding()
     if not embedded then
         embedded = true
         PQ:SetScale(pf:GetScale())
-        PQ:SetFrameStrata(pf:GetFrameStrata())
-        PQ:SetFrameLevel(bf:GetFrameLevel() + 10)
         PQ:ClearAllPoints()
         PQ:SetPoint("BOTTOMRIGHT", bf, "BOTTOMRIGHT", -2, 3)
     end
