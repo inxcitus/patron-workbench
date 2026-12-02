@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The cast bar is no longer hidden behind the order list when crafting the first order.
+
 ## 1.1.1
 
 - Updated for World of Warcraft 12.1.7.
