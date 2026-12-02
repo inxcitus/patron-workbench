@@ -3,6 +3,7 @@
 ## Unreleased
 
 - The cast bar is no longer hidden behind the order list when crafting the first order.
+- A craft interrupted by moving no longer leaves the order on Working until Refresh is clicked.
 
 ## 1.1.1
 

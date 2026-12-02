@@ -1736,6 +1736,7 @@ local function PrepareConcentration(e, claimed)
 end
 
 local lastCraftClick = 0
+local craftCastGUID
 local function DirectCraft(e, claimed)
     if GetTime() - lastCraftClick < 1.0 then return end
     if not claimed or not SameID(claimed.orderID, e.order.orderID) then return end
@@ -2720,6 +2721,9 @@ for _, ev in ipairs({
 }) do
     pcall(PQ.RegisterEvent, PQ, ev)
 end
+for _, ev in ipairs({ "UNIT_SPELLCAST_START", "UNIT_SPELLCAST_INTERRUPTED", "UNIT_SPELLCAST_FAILED" }) do
+    PQ:RegisterUnitEvent(ev, "player")
+end
 
 local lastMaterialCounts = {}
 local function MaterialCountsChanged()
@@ -2766,6 +2770,20 @@ PQ:SetScript("OnEvent", function(self, ev, a1, a2)
         if self:IsShown() and self.dirty then
             self.dirty = nil
             ScheduleRebuild(0.1)
+        end
+        return
+    end
+    if ev == "UNIT_SPELLCAST_START" then
+        local isTradeSkill = select(6, UnitCastingInfo("player"))
+        if craftSent and isTradeSkill then craftCastGUID = a2 end
+        return
+    end
+    if ev == "UNIT_SPELLCAST_INTERRUPTED" or ev == "UNIT_SPELLCAST_FAILED" then
+        if craftSent and craftCastGUID and a2 == craftCastGUID then
+            craftSent = nil
+            craftCastGUID = nil
+            Unlock()
+            if self:IsShown() then self:Refresh() end
         end
         return
     end

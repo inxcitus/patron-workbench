@@ -42,6 +42,7 @@ read_globals = {
     "GetCVarBool",
     "GetTime",
     "InCombatLockdown",
+    "UnitCastingInfo",
     "IsShiftKeyDown",
     "ProfessionsFrame",
     "STATICPOPUP_NUMDIALOGS",
