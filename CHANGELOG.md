@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.1
+
+- Updated for World of Warcraft 12.1.7.
+
 ## 1.1.0
 
 - An order you do not have all materials for is grayed out.
