@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.3
 
 - Orders planned with concentration craft with it directly, without the extra Add Conc step.
 - Concentration is shown with its cost in the Materials column.
