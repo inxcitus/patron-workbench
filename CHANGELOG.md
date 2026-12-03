@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Orders planned with concentration craft with it directly, without the extra Add Conc step.
+- Concentration is shown with its cost in the Materials column.
+- Chat messages appear only with the new Debug messages setting.
+
 ## 1.1.2
 
 - The cast bar is no longer hidden behind the order list when crafting the first order.

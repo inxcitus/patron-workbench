@@ -27,6 +27,7 @@ Press ESC, open **Options > AddOns > Patron Workbench**:
 - Use concentration
 - Show item icons
 - Show tooltips
+- Debug messages
 
 ![The Patron Workbench settings](assets/Settings.png)
 

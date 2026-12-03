@@ -1,7 +1,10 @@
 local ADDON = "PatronWorkbench"
 local TITLE = "Patron Workbench"
 local CALLER = ADDON
-local function Say(text) print("|cff00ccff" .. TITLE .. "|r: " .. text) end
+local function Reply(text) print("|cff00ccff" .. TITLE .. "|r: " .. text) end
+local function Say(text)
+    if PatronWorkbenchDB and PatronWorkbenchDB.debugMessages == true then Reply(text) end
+end
 local PQ = CreateFrame("Frame", "PatronWorkbenchFrame", UIParent, "BasicFrameTemplateWithInset")
 PQ:Hide()
 local templateRegions = { PQ:GetRegions() }
@@ -11,7 +14,6 @@ local rows, orders, displayedOrders, pendingCraft = {}, {}, {}, nil
 local done, pendingComplete = {}, nil
 local crafted = {}
 local craftSent   -- orderID (string) we sent Create for and are waiting to finish
-local preparedConcentration -- explicit Add Conc confirmation for one exact order/setup
 
 -- The claimed order, except one we have just completed (the game keeps returning it for a short while)
 local function GetClaimed()
@@ -1648,7 +1650,6 @@ local claimToken = 0
 local function ResetBusy()
     pendingCraft, pendingComplete = nil, nil
     craftSent = nil
-    preparedConcentration = nil
     claimToken = claimToken + 1
     actionLock = nil
 end
@@ -1680,7 +1681,6 @@ local function ClaimOrComplete(e)
             break
         end
     end
-    preparedConcentration = nil
     claimToken = claimToken + 1
     local token = claimToken
     local id = o.orderID
@@ -1702,37 +1702,6 @@ local function ClaimOrComplete(e)
         if PQ:IsShown() then PQ:Refresh() end
         Say("The game did not answer the claim. Reopen the profession window or /reload, then try again.")
     end)
-end
-
-local function ConcentrationSetupKey(e)
-    local reagents = {}
-    for _, info in ipairs(e.operationInfos or e.craftInfos or {}) do
-        local reagent = info.reagent or {}
-        reagents[#reagents + 1] = table.concat({ tostring(info.dataSlotIndex),
-            tostring(reagent.itemID), tostring(reagent.currencyID), tostring(info.quantity) }, ":")
-    end
-    table.sort(reagents)
-    return table.concat({ tostring(e.order.orderID), tostring(e.order.spellID),
-        tostring(e.minQ), tostring(e.concentrationCost), tostring(e.concentrationCurrencyID),
-        table.concat(reagents, ",") }, "|")
-end
-
-local function ConcentrationPrepared(e)
-    return preparedConcentration == ConcentrationSetupKey(e)
-end
-
-local function PrepareConcentration(e, claimed)
-    if not claimed or not SameID(claimed.orderID, e.order.orderID) then return end
-    if ConcMode() == "off" or not e.useConcentration or e.qualityOK == false or e.qualityKnown == false then return end
-    local cost = tonumber(e.concentrationCost)
-    local balance = ConcentrationBalance(e.concentrationCurrencyID)
-    if not cost or not balance or balance < cost then
-        Say("Not enough concentration, or the balance could not be read. Click Refresh.")
-        return
-    end
-    -- This click only enables concentration. The following Create click spends it.
-    preparedConcentration = ConcentrationSetupKey(e)
-    PQ:Refresh()
 end
 
 local lastCraftClick = 0
@@ -1763,10 +1732,9 @@ local function DirectCraft(e, claimed)
     local o = claimed
     local orderID = o.orderID
     local conc = e.useConcentration and true or false
-    if conc and (ConcMode() == "off" or not ConcentrationPrepared(e)) then
-        preparedConcentration = nil
-        Say("Click Add Conc to enable concentration before creating this order.")
-        PQ:Refresh()
+    if conc and ConcMode() == "off" then
+        planCache[tostring(orderID)] = nil
+        Rebuild()
         return
     end
     if e.minQ > 1 then
@@ -1776,7 +1744,6 @@ local function DirectCraft(e, claimed)
         if not quality or quality < e.minQ or (conc and
             (not op.concentrationCost or not balance or balance < op.concentrationCost
                 or op.concentrationCost ~= e.concentrationCost)) then
-            preparedConcentration = nil
             planCache[tostring(orderID)] = nil
             Say("Quality or concentration changed. Updating the order before crafting.")
             Rebuild()
@@ -1826,7 +1793,6 @@ local function ReleaseClaimed(e)
     end
     Lock(6)
     craftSent = nil
-    preparedConcentration = nil
     crafted[tostring(claimed.orderID)] = nil
     C_CraftingOrders.ReleaseOrder(claimed.orderID, prof)
     -- safety net if the response event never arrives
@@ -1838,7 +1804,7 @@ local function ReleaseClaimed(e)
 end
 
 -- Only these states are clickable; everything else (Working / Wait / Busy / Quality) is greyed out.
-local ACTIONABLE = { Claim = true, Create = true, ["Add Conc"] = true, Confirm = true, Complete = true }
+local ACTIONABLE = { Claim = true, Create = true, Confirm = true, Complete = true }
 local START_ORDER_LABEL = PROFESSIONS_START_ORDER or "Start Order"
 local CANCEL_ORDER_LABEL = PROFESSIONS_CRAFTER_RELEASE_ORDER or "Cancel Order"
 local COMPLETE_ORDER_LABEL = PROFESSIONS_COMPLETE_ORDER or "Complete Order"
@@ -1884,7 +1850,6 @@ local function StateOf(e, claimed)
     if claimed.isFulfillable or crafted[tostring(claimed.orderID)] or completeShown then return "Complete" end
     if e.qualityKnown == false then return "Q?" end
     if e.qualityOK == false then return "Quality" end
-    if e.useConcentration and not ConcentrationPrepared(e) then return "Add Conc" end
     return "Create"
 end
 
@@ -1907,7 +1872,7 @@ end
 local function CanContinueClaimed(e, claimed)
     local state = StateOf(e, claimed)
     if state == "Complete" or state == "Confirm" then return true end
-    return (state == "Create" or state == "Add Conc") and HasMaterialsNow(e)
+    return state == "Create" and HasMaterialsNow(e)
 end
 
 local function ViewOrderInBlizzardUI(e)
@@ -1932,8 +1897,6 @@ local function PerformOrderAction(button, e, mouseButton)
     local mine = claimed and SameID(claimed.orderID, e.order.orderID)
     if state == "Claim" or state == "Complete" or (mine and mouseButton == "RightButton") then
         ClaimOrComplete(e)
-    elseif state == "Add Conc" then
-        PrepareConcentration(e, claimed)
     elseif state == "Create" then
         DirectCraft(e, claimed)
     elseif state == "Confirm" then
@@ -2130,6 +2093,22 @@ for i = 1, VISIBLE do
         ic:Hide()
         r.matIcons[k] = ic
     end
+    r.concIcon = CreateFrame("Frame", nil, r)
+    r.concIcon:SetSize(20, 20)
+    r.concIcon.tex = r.concIcon:CreateTexture(nil, "ARTWORK"); r.concIcon.tex:SetAllPoints()
+    r.concIcon.cnt = r.concIcon:CreateFontString(nil, "OVERLAY", "NumberFontNormalSmall")
+    r.concIcon.cnt:SetPoint("BOTTOMRIGHT", 2, -1)
+    r.concIcon:EnableMouse(true)
+    SetQueueTooltip(r.concIcon, function(self)
+        local d = self.data; if not d then return end
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:SetCurrencyByID(d.currencyID)
+        local ok = d.have ~= nil and d.have >= d.need
+        GameTooltip:AddLine("Have " .. tostring(d.have or "?") .. " / need " .. d.need, ok and .3 or 1, ok and 1 or .3, .3)
+        GameTooltip:Show()
+    end)
+    r.concIcon:SetScript("OnMouseUp", OnIconClick)
+    r.concIcon:Hide()
     r.icons = {}
     for k = 1, 4 do
         local ic = CreateFrame("Frame", nil, r)
@@ -2168,13 +2147,10 @@ for i = 1, VISIBLE do
         GameTooltip:SetText(LabelOf(state, e))
         if state == "Claim" then
             GameTooltip:AddLine("Left-click to start this order. Then craft it and complete it.", .8, .8, .8, true)
-        elseif state == "Add Conc" then
-            GameTooltip:AddLine("Enable concentration for this order. Then click " .. CraftLabel(e) .. " to craft it.", .8, .8, .8, true)
-            GameTooltip:AddLine(CraftLabel(e) .. " will use " .. tostring(e.concentrationCost or "?") .. " concentration.", 1, .85, .4, true)
         elseif state == "Create" then
             GameTooltip:AddLine("Left-click to craft this order.", .8, .8, .8, true)
             if e.useConcentration then
-                GameTooltip:AddLine("Concentration enabled: " .. tostring(e.concentrationCost or "?") .. " points.", 1, .85, .4, true)
+                GameTooltip:AddLine("Uses " .. tostring(e.concentrationCost or "?") .. " concentration.", 1, .85, .4, true)
             end
         elseif state == "Confirm" then
             GameTooltip:AddLine("Left-click to confirm the crafting prompt.", .8, .8, .8, true)
@@ -2333,7 +2309,7 @@ for i = 1, VISIBLE do
     local function UpdateHighlight()
         r.highlight:SetShown(r.entry ~= nil and r:IsMouseOver())
     end
-    for _, widget in ipairs({ r, r.itemHit, r.btn, r.back, unpack(r.matIcons) }) do
+    for _, widget in ipairs({ r, r.itemHit, r.btn, r.back, r.concIcon, unpack(r.matIcons) }) do
         widget:HookScript("OnEnter", UpdateHighlight)
         widget:HookScript("OnLeave", UpdateHighlight)
     end
@@ -2402,7 +2378,9 @@ function PQ:Refresh()
                 r.mat:SetText("|cffff4040Missing " .. missing .. "|r")
             end
             local mats = e.mats or {}
-            r.mat:SetShown(#mats == 0)
+            local concentrationCost = e.useConcentration and tonumber(e.concentrationCost) or 0
+            local concentrationCurrencyID = concentrationCost > 0 and ConcentrationCurrencyID(e.concentrationCurrencyID)
+            r.mat:SetShown(#mats == 0 and not concentrationCurrencyID)
             for k, ic in ipairs(r.matIcons) do
                 local m = mats[k]
                 if m and m.itemID then
@@ -2419,6 +2397,26 @@ function PQ:Refresh()
                     ic.data = nil
                     ic:Hide()
                 end
+            end
+            local concentrationInfo = concentrationCurrencyID and C_CurrencyInfo.GetCurrencyInfo(concentrationCurrencyID)
+            if concentrationInfo then
+                local slot = math.min(#mats, #r.matIcons)
+                local have = concentrationInfo.quantity
+                local short = have == nil or have < concentrationCost
+                local ci = r.concIcon
+                ci.data = { currencyID = concentrationCurrencyID, need = concentrationCost, have = have }
+                ci:ClearAllPoints()
+                ci:SetPoint("LEFT", X.mat + 4 + slot * 23, 0)
+                ci.tex:SetTexture(concentrationInfo.iconFileID)
+                ci.tex:SetDesaturated(short)
+                ci.tex:SetVertexColor(1, short and .35 or 1, short and .35 or 1)
+                ci.cnt:SetText(concentrationCost)
+                ci.cnt:SetTextColor(1, short and .25 or 1, short and .25 or 1)
+                ci:SetAlpha(dim)
+                ci:Show()
+            else
+                r.concIcon.data = nil
+                r.concIcon:Hide()
             end
             local state = StateOf(e, claimed)
             ApplyButtonState(r.btn, state, LabelOf(state, e))
@@ -2448,7 +2446,6 @@ function PQ:Refresh()
                 local state = StateOf(current, claimed)
                 if state == "Working..." then label = "Working..."
                 elseif state == "Complete" then label = COMPLETE_ORDER_LABEL
-                elseif state == "Add Conc" then label = "Add Conc"
                 elseif state == "Create" then label = CraftLabel(current)
                 elseif state == "Confirm" then label = "Confirm Current"
                 elseif state == "Wait" then label = "Working..."
@@ -2499,7 +2496,7 @@ SetQueueTooltip(craftNextButton, function(self)
     GameTooltip:SetOwner(self, "ANCHOR_TOP")
     GameTooltip:SetText("Craft Next")
     GameTooltip:AddLine("With no order claimed, claims the most profitable order you can craft right now.", .8, .8, .8, true)
-    GameTooltip:AddLine("Click through " .. START_ORDER_LABEL .. ", " .. CraftLabel() .. " and " .. COMPLETE_ORDER_LABEL .. ". Orders using concentration have an Add Conc step first.", .8, .8, .8, true)
+    GameTooltip:AddLine("Click through " .. START_ORDER_LABEL .. ", " .. CraftLabel() .. " and " .. COMPLETE_ORDER_LABEL .. ". Orders planned with concentration craft with it.", .8, .8, .8, true)
     GameTooltip:Show()
 end)
 
@@ -2543,7 +2540,6 @@ end)
 EventRegistry:RegisterCallback("Professions.ProfessionSelected", function()
     expansionDropdown:GenerateMenu()
     if PQ:IsShown() and not InCombatLockdown() then
-        preparedConcentration = nil
         wipe(planCache)
         PQ:Request()
     end
@@ -2598,7 +2594,6 @@ EventUtil.ContinueOnAddOnLoaded(ADDON, function()
         function() return ConcMode() == "prefer" end,
         function(value)
             DB().concMode = value and "prefer" or "off"
-            preparedConcentration = nil
             wipe(planCache)
             if PQ:IsShown() then Rebuild() end
         end)
@@ -2613,6 +2608,10 @@ EventUtil.ContinueOnAddOnLoaded(ADDON, function()
         "Show tooltips for the crafted item, the rewards, the order details and the buttons.", false,
         function() return DB().showTooltips == true end,
         function(value) DB().showTooltips = value end)
+    AddCheckbox("PATRONWORKBENCH_DEBUG", "Debug messages",
+        "Show Patron Workbench messages in the chat, such as why an order could not be loaded or crafted.", false,
+        function() return DB().debugMessages == true end,
+        function(value) DB().debugMessages = value end)
 
     Settings.RegisterAddOnCategory(category)
 end)
@@ -2829,13 +2828,11 @@ PQ:SetScript("OnEvent", function(self, ev, a1, a2)
     elseif ev == "CRAFTINGORDERS_RELEASE_ORDER_RESPONSE" then
         Unlock()
         craftSent = nil
-        preparedConcentration = nil
         wipe(planCache)
         Rebuild()
         C_Timer.After(0.5, function() if PQ:IsShown() then PQ:Request() end end)
     elseif ev == "CRAFTINGORDERS_FULFILL_ORDER_RESPONSE" and a1 == Enum.CraftingOrderResult.Ok then
         Unlock()
-        preparedConcentration = nil
         local id = (type(a2) == "number" and a2) or pendingComplete
         if id then done[tostring(id)] = true end
         pendingComplete = nil
@@ -2862,13 +2859,11 @@ PQ:SetScript("OnEvent", function(self, ev, a1, a2)
     elseif ev == "CRAFTINGORDERS_CLAIMED_ORDER_ADDED" then
         if pendingCraft and NoteClaimed() then Unlock() end
     elseif ev == "CRAFTINGORDERS_CLAIMED_ORDER_REMOVED" then
-        preparedConcentration = nil
         C_Timer.After(0.2, function() if PQ:IsShown() then PQ:Refresh() end end)
     elseif ev == "CRAFTINGORDERS_CRAFT_ORDER_RESPONSE" and craftSent and SameID(a2, craftSent)
         and a1 ~= Enum.CraftingOrderResult.Ok then
         Unlock()
         craftSent = nil
-        preparedConcentration = nil
         wipe(planCache)
         Say("Could not create the order (" .. ResultName(a1) .. ").")
         if self:IsShown() then Rebuild() end
@@ -2900,7 +2895,7 @@ end)
 PQ:SetScript("OnShow", function() PQ:Request() end)
 
 local function PrintHelp()
-    Say("Commands:")
+    Reply("Commands:")
     print("  /pwb - switch between Patron Workbench and the Blizzard patron list")
     print("  /pwb reset - clear a stuck order state (Refresh does the same)")
 end
@@ -2914,16 +2909,16 @@ SlashCmdList.PATRONWORKBENCH = function(msg)
     if cmd == "reset" then
         ResetBusy()
         wipe(planCache)
-        Say("Stuck states cleared.")
+        Reply("Stuck states cleared.")
         if PQ:IsShown() then Rebuild() end
         return
     end
     if cmd ~= "" then PrintHelp(); return end
     if InCombatLockdown() then
-        Say("You can switch the patron list after combat.")
+        Reply("You can switch the patron list after combat.")
         return
     end
     DB().embedDisabled = DB().embedDisabled ~= true
-    Say(DB().embedDisabled and "Showing the Blizzard patron list. Type /pwb to switch back." or "Showing Patron Workbench in the Patron tab.")
+    Reply(DB().embedDisabled and "Showing the Blizzard patron list. Type /pwb to switch back." or "Showing Patron Workbench in the Patron tab.")
     UpdateEmbedding()
 end
