@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Renamed to Patron Order Workbench.
+
 ## 1.1.3
 
 - Orders planned with concentration craft with it directly, without the extra Add Conc step.

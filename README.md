@@ -1,8 +1,8 @@
-# Patron Workbench
+# Patron Order Workbench
 
 A World of Warcraft addon that replaces the list in the **Patron** tab of the crafting orders with a sortable list built for crafting patron orders quickly.
 
-![The Patron tab with Patron Workbench](assets/Orders.png)
+![The Patron tab with Patron Order Workbench](assets/Orders.png)
 
 ## Features
 
@@ -20,7 +20,7 @@ Download the zip from the [latest release](https://github.com/inxcitus/patron-wo
 
 ## Settings
 
-Press ESC, open **Options > AddOns > Patron Workbench**:
+Press ESC, open **Options > AddOns > Patron Order Workbench**:
 
 - Profit filter
 - Hide unlearned recipes
@@ -29,11 +29,11 @@ Press ESC, open **Options > AddOns > Patron Workbench**:
 - Show tooltips
 - Debug messages
 
-![The Patron Workbench settings](assets/Settings.png)
+![The Patron Order Workbench settings](assets/Settings.png)
 
 ## Commands
 
-- `/pwb` switches between Patron Workbench and the Blizzard patron list.
+- `/pwb` switches between Patron Order Workbench and the Blizzard patron list.
 - `/pwb reset` clears a stuck order state.
 
 ## Bugs and ideas

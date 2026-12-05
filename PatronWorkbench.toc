@@ -1,5 +1,5 @@
 ## Interface: 120107
-## Title: Patron Workbench
+## Title: Patron Order Workbench
 ## Notes: Replaces the Patron tab of the crafting orders with a sortable list showing profit, materials and rewards, and crafts orders in a few clicks.
 ## Notes-deDE: Ersetzt den Auftraggeber-Reiter der Handwerksaufträge durch eine sortierbare Liste mit Gewinn, Materialien und Belohnungen und stellt Aufträge mit wenigen Klicks her.
 ## Author: inexcitus

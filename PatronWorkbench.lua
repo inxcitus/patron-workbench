@@ -1,5 +1,5 @@
 local ADDON = "PatronWorkbench"
-local TITLE = "Patron Workbench"
+local TITLE = "Patron Order Workbench"
 local CALLER = ADDON
 local function Reply(text) print("|cff00ccff" .. TITLE .. "|r: " .. text) end
 local function Say(text)
@@ -2609,7 +2609,7 @@ EventUtil.ContinueOnAddOnLoaded(ADDON, function()
         function() return DB().showTooltips == true end,
         function(value) DB().showTooltips = value end)
     AddCheckbox("PATRONWORKBENCH_DEBUG", "Debug messages",
-        "Show Patron Workbench messages in the chat, such as why an order could not be loaded or crafted.", false,
+        "Show Patron Order Workbench messages in the chat, such as why an order could not be loaded or crafted.", false,
         function() return DB().debugMessages == true end,
         function(value) DB().debugMessages = value end)
 
@@ -2896,7 +2896,7 @@ PQ:SetScript("OnShow", function() PQ:Request() end)
 
 local function PrintHelp()
     Reply("Commands:")
-    print("  /pwb - switch between Patron Workbench and the Blizzard patron list")
+    print("  /pwb - switch between Patron Order Workbench and the Blizzard patron list")
     print("  /pwb reset - clear a stuck order state (Refresh does the same)")
 end
 
@@ -2919,6 +2919,6 @@ SlashCmdList.PATRONWORKBENCH = function(msg)
         return
     end
     DB().embedDisabled = DB().embedDisabled ~= true
-    Reply(DB().embedDisabled and "Showing the Blizzard patron list. Type /pwb to switch back." or "Showing Patron Workbench in the Patron tab.")
+    Reply(DB().embedDisabled and "Showing the Blizzard patron list. Type /pwb to switch back." or "Showing Patron Order Workbench in the Patron tab.")
     UpdateEmbedding()
 end
