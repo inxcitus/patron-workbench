@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.5
 
 - Craft Next picks orders whose materials are all supplied by the patron first.
 
