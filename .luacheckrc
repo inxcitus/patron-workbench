@@ -14,6 +14,7 @@ globals = {
 read_globals = {
     "ChatFrameUtil",
     "CreateSettingsListSectionHeaderInitializer",
+    "ElvUI",
     "MenuUtil",
     "Professions",
     "Item",
