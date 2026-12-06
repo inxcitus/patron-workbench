@@ -13,6 +13,9 @@ globals = {
 
 read_globals = {
     "ChatFrameUtil",
+    "CreateSettingsListSectionHeaderInitializer",
+    "MenuUtil",
+    "Professions",
     "Item",
     "IsModifiedClick",
     "IsModifierKeyDown",

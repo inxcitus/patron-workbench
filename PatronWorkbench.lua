@@ -263,6 +263,44 @@ local function ConcMode()
     return "prefer"
 end
 
+-- Soulbound Midnight finishing reagents in fill priority: Multicraft, Resourcefulness, Ingenuity, higher rarity first.
+local FINISHING_REAGENTS = {
+    { itemID = 247724 }, -- Multicraft Manifold
+    { itemID = 247719 }, -- Multicraft Matrix
+    { itemID = 247726 }, -- Resourceful Routing
+    { itemID = 247725 }, -- Resourceful Rebar
+    { itemID = 247788, ingenuity = true }, -- Ingenious Identity
+    { itemID = 260630, ingenuity = true }, -- Ingenious Identifier
+}
+-- Per-order slot choices for this session: nil = automatic, false = none, itemID = that reagent.
+local finishingChoices = {}
+
+local function FinishingEnabled()
+    return DB().finishingReagents ~= false
+end
+
+local function FinishingChoice(orderID, dataSlotIndex)
+    local choices = finishingChoices[tostring(orderID)]
+    if not choices or dataSlotIndex == nil then return nil end
+    return choices[dataSlotIndex]
+end
+
+local function FinishingSlotLocked(slot, spellID)
+    if not (Professions and Professions.GetReagentSlotStatus) then return false end
+    local recipeInfo = RecipeInfo(spellID)
+    if not recipeInfo then return false end
+    local ok, locked = pcall(Professions.GetReagentSlotStatus, slot, recipeInfo)
+    return ok and locked and true or false
+end
+
+local function RegularMats(mats)
+    local out = {}
+    for _, m in ipairs(mats or {}) do
+        if not m.finishing then out[#out + 1] = m end
+    end
+    return out
+end
+
 local function DescribeReagent(entry)
     if type(entry) ~= "table" then return end
     local reagent, dataSlotIndex
@@ -890,6 +928,74 @@ local function Analyze(order, sharedStock, concModeOverride)
         concentrationCurrencyID = concentrationOp and concentrationOp.concentrationCurrencyID
     end
 
+    -- Finishing reagents go on top of the chosen allocation; each one must keep the required quality.
+    local finishing, finishingMats = {}, {}
+    local baseInfoCount = #operationInfos
+    if not isRecraft and FinishingEnabled() then
+        operationInfos = CopyList(operationInfos)
+        local usedHere = {}
+        for _, slot in ipairs(schematic and schematic.reagentSlotSchematics or {}) do
+            if SlotKind(slot) == "finishing" and not SlotIsCustomer(slot, supplied, false)
+                and not FinishingSlotLocked(slot, order.spellID) then
+                local qty = slot.quantityRequired or 1
+                if qty <= 0 then qty = 1 end
+                local accepted = {}
+                for _, rg in ipairs(slot.reagents or {}) do
+                    if rg.itemID then accepted[rg.itemID] = rg end
+                end
+                local candidates = {}
+                for _, reagent in ipairs(FINISHING_REAGENTS) do
+                    if accepted[reagent.itemID] then
+                        priceIDs[#priceIDs + 1] = reagent.itemID
+                        if Available(reagent.itemID) - (usedHere[reagent.itemID] or 0) >= qty then
+                            candidates[#candidates + 1] = reagent
+                        end
+                    end
+                end
+                if #candidates > 0 then
+                    local slotChoice = FinishingChoice(order.orderID, slot.dataSlotIndex)
+                    local entry = { dataSlotIndex = slot.dataSlotIndex, candidates = {}, choice = slotChoice }
+                    for _, reagent in ipairs(candidates) do
+                        entry.candidates[#entry.candidates + 1] = reagent.itemID
+                        local wanted
+                        if slotChoice == nil then
+                            wanted = not reagent.ingenuity or useConcentration
+                        else
+                            wanted = slotChoice == reagent.itemID
+                        end
+                        local info = wanted and not entry.itemID and ReagentInfo(accepted[reagent.itemID], qty, slot.dataSlotIndex)
+                        if info then
+                            local fits, trialOp, quality = true, nil, nil
+                            if minQ > 1 then
+                                local trial = CopyList(operationInfos)
+                                trial[#trial + 1] = info
+                                trialOp = OperationInfo(order.spellID, trial, order.orderID, useConcentration, isRecraft)
+                                quality = OperationQuality(trialOp)
+                                fits = quality ~= nil and quality >= minQ
+                                if fits and useConcentration then fits = CanAffordConcentration(trialOp) end
+                            end
+                            if fits then
+                                entry.itemID = reagent.itemID
+                                operationInfos[#operationInfos + 1] = info
+                                usedHere[reagent.itemID] = (usedHere[reagent.itemID] or 0) + qty
+                                finishingMats[#finishingMats + 1] = {
+                                    itemID = reagent.itemID, need = qty, have = Available(reagent.itemID), finishing = true,
+                                }
+                                if trialOp then
+                                    op = trialOp
+                                    if useConcentration then reachQc = quality else reachQ = quality end
+                                end
+                            else
+                                entry.skipped = true
+                            end
+                        end
+                    end
+                    finishing[#finishing + 1] = entry
+                end
+            end
+        end
+    end
+
     -- Keep the exact allocation that produced the quoted quality and concentration cost.
     -- CraftRecipe takes only the crafter's entries. Fixed materials already include required extras.
     local craftInfos, needByID = {}, {}
@@ -901,7 +1007,7 @@ local function Analyze(order, sharedStock, concModeOverride)
         local info = operationInfos[i]
         craftInfos[#craftInfos + 1] = info
         local itemID = info.reagent.itemID
-        if i > fixedEntryCount and itemID then
+        if i > fixedEntryCount and i <= baseInfoCount and itemID then
             needByID[itemID] = (needByID[itemID] or 0) + info.quantity
         end
     end
@@ -911,6 +1017,7 @@ local function Analyze(order, sharedStock, concModeOverride)
         mats[#mats + 1] = { itemID = itemID, need = qty, have = have }
         if qty > have then need[#need + 1] = { itemID = itemID, qty = qty - have } end
     end
+    Append(mats, finishingMats)
 
     local recipeInfo = RecipeInfo(order.spellID)
     local learned = (not recipeInfo) or recipeInfo.learned ~= false
@@ -928,7 +1035,7 @@ local function Analyze(order, sharedStock, concModeOverride)
         qualityOK = qualityOK and learned, qualityKnown = qualityKnown, learned = learned, firstCraft = firstCraft,
         concentrationCost = resolvedConcentrationCost,
         concentrationCurrencyID = concentrationCurrencyID or (op and op.concentrationCurrencyID),
-        priceIDs = priceIDs, isRecraft = isRecraft,
+        priceIDs = priceIDs, isRecraft = isRecraft, finishing = finishing,
     }
 end
 
@@ -1251,7 +1358,7 @@ local function RebuildNow()
                 concentrationCurrencyID = plan.concentrationCurrencyID,
                 concentrationPlan = plan.concentrationPlan,
                 noConcentrationPlan = plan.noConcentrationPlan,
-                isRecraft = plan.isRecraft,
+                isRecraft = plan.isRecraft, finishing = plan.finishing,
                 excluded = IsOrderExcluded(o.orderID, commission + reward - plan.cost, plan.learned),
                 firstCraftAvailable = plan.firstCraft,
             }
@@ -1420,6 +1527,7 @@ local function RebuildNow()
             e.concentrationCost = plan.concentrationCost
             e.concentrationCurrencyID = plan.concentrationCurrencyID
             e.isRecraft = plan.isRecraft
+            e.finishing = plan.finishing
             e.priceAge, e.priceAgeUnknown, e.stalePrice, e.materialPriceApprox, e.rewardPriceApprox = PriceConfidence(e.order, e.mats)
             e.priceApprox = e.materialPriceApprox or e.rewardPriceApprox
         end
@@ -1865,7 +1973,7 @@ local function NextCraftableEntry()
     for _, candidate in ipairs(orders) do
         if not candidate.excluded and candidate.learned ~= false and candidate.qualityOK ~= false
             and candidate.qualityKnown ~= false and HasMaterialsNow(candidate) then
-            if #(candidate.mats or {}) == 0 then return candidate end
+            if #RegularMats(candidate.mats) == 0 then return candidate end
             fallback = fallback or candidate
         end
     end
@@ -2045,6 +2153,43 @@ local function OnIconClick(self)
     if d and IsModifiedClick() then LinkItem(d.itemID, d.link, d.currencyID) end
 end
 
+local function SetFinishingChoice(orderID, dataSlotIndex, choice)
+    local key = tostring(orderID)
+    finishingChoices[key] = finishingChoices[key] or {}
+    finishingChoices[key][dataSlotIndex] = choice
+    planCache[key] = nil
+    Rebuild()
+end
+
+local function OpenFinishingMenu(owner, e, slotData)
+    if not (MenuUtil and MenuUtil.CreateContextMenu) then return end
+    local orderID, slotIndex = e.order.orderID, slotData.dataSlotIndex
+    local function IsSelected(value)
+        local current = FinishingChoice(orderID, slotIndex)
+        if value == "auto" then return current == nil end
+        if value == "none" then return current == false end
+        return current == value
+    end
+    local function Select(value)
+        if value == "auto" then
+            SetFinishingChoice(orderID, slotIndex, nil)
+        elseif value == "none" then
+            SetFinishingChoice(orderID, slotIndex, false)
+        else
+            SetFinishingChoice(orderID, slotIndex, value)
+        end
+    end
+    MenuUtil.CreateContextMenu(owner, function(_, root)
+        root:CreateTitle("Finishing reagent")
+        root:CreateRadio("Automatic", IsSelected, Select, "auto")
+        for _, itemID in ipairs(slotData.candidates or {}) do
+            local name = ItemName(itemID) or ("Item " .. itemID)
+            root:CreateRadio(name .. " (" .. ItemCount(itemID) .. ")", IsSelected, Select, itemID)
+        end
+        root:CreateRadio("None", IsSelected, Select, "none")
+    end)
+end
+
 for i = 1, VISIBLE do
     local r = CreateFrame("Frame", nil, PQ)
     r:SetSize(770, ROW_H)
@@ -2112,6 +2257,43 @@ for i = 1, VISIBLE do
     end)
     r.concIcon:SetScript("OnMouseUp", OnIconClick)
     r.concIcon:Hide()
+    r.finIcons = {}
+    for k = 1, 2 do
+        local ic = CreateFrame("Frame", nil, r)
+        ic:SetSize(20, 20)
+        ic.tex = ic:CreateTexture(nil, "ARTWORK"); ic.tex:SetAllPoints()
+        ic:EnableMouse(true)
+        SetQueueTooltip(ic, function(self)
+            local d = self.data; if not d then return end
+            GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+            if d.itemID then
+                GameTooltip:SetItemByID(d.itemID)
+                GameTooltip:AddLine("Finishing reagent for this order.", .5, 1, .5, true)
+            else
+                GameTooltip:SetText("Finishing reagent")
+                if d.choice == false then
+                    GameTooltip:AddLine("None chosen for this order.", .8, .8, .8, true)
+                elseif d.skipped then
+                    GameTooltip:AddLine("Left out: it would miss the required quality or concentration.", 1, .4, .4, true)
+                else
+                    GameTooltip:AddLine("No fitting reagent is used for this craft.", .8, .8, .8, true)
+                end
+            end
+            GameTooltip:AddLine("Click to change it for this order.", .5, .8, 1, true)
+            GameTooltip:Show()
+        end)
+        ic:SetScript("OnMouseUp", function(self)
+            local d = self.data
+            if not d or not r.entry then return end
+            if IsModifiedClick() then
+                if d.itemID then LinkItem(d.itemID) end
+                return
+            end
+            OpenFinishingMenu(self, r.entry, d)
+        end)
+        ic:Hide()
+        r.finIcons[k] = ic
+    end
     r.icons = {}
     for k = 1, 4 do
         local ic = CreateFrame("Frame", nil, r)
@@ -2286,10 +2468,13 @@ for i = 1, VISIBLE do
         if e.learned == false then GameTooltip:AddLine("Recipe not learned.", 1, .3, .3) end
         GameTooltip:AddLine("Materials (have / need):", 1, .82, 0)
         GameTooltip:AddLine("Materials in your bags go to the most profitable orders first.", .7, .7, .7, true)
-        if #e.mats == 0 then GameTooltip:AddLine("all supplied by the patron", .5, 1, .5) end
+        local regularMats = RegularMats(e.mats)
+        if #regularMats == 0 then GameTooltip:AddLine("all supplied by the patron", .5, 1, .5) end
         for _, m in ipairs(e.mats) do
             local ok = m.have >= m.need
-            GameTooltip:AddDoubleLine((ItemName(m.itemID) or m.itemID) .. TierTag(m.itemID), m.have .. " / " .. m.need,
+            local label = (ItemName(m.itemID) or m.itemID) .. TierTag(m.itemID)
+            if m.finishing then label = label .. " (finishing)" end
+            GameTooltip:AddDoubleLine(label, m.have .. " / " .. m.need,
                 1, 1, 1, ok and 0.3 or 1, ok and 1 or 0.3, 0.3)
         end
         if e.materialUnk then
@@ -2313,6 +2498,10 @@ for i = 1, VISIBLE do
         r.highlight:SetShown(r.entry ~= nil and r:IsMouseOver())
     end
     for _, widget in ipairs({ r, r.itemHit, r.btn, r.back, r.concIcon, unpack(r.matIcons) }) do
+        widget:HookScript("OnEnter", UpdateHighlight)
+        widget:HookScript("OnLeave", UpdateHighlight)
+    end
+    for _, widget in ipairs(r.finIcons) do
         widget:HookScript("OnEnter", UpdateHighlight)
         widget:HookScript("OnLeave", UpdateHighlight)
     end
@@ -2373,17 +2562,31 @@ function PQ:Refresh()
                     ic.data = nil; ic:Hide()
                 end
             end
-            if #(e.mats or {}) == 0 then
+            local mats = RegularMats(e.mats)
+            if #mats == 0 then
                 r.mat:SetText("|cff40ff40Supplied|r")
             elseif missing == 0 then
                 r.mat:SetText("|cff40ff40Have all|r")
             else
                 r.mat:SetText("|cffff4040Missing " .. missing .. "|r")
             end
-            local mats = e.mats or {}
             local concentrationCost = e.useConcentration and tonumber(e.concentrationCost) or 0
             local concentrationCurrencyID = concentrationCost > 0 and ConcentrationCurrencyID(e.concentrationCurrencyID)
-            r.mat:SetShown(#mats == 0 and not concentrationCurrencyID)
+            local concentrationInfo = concentrationCurrencyID and C_CurrencyInfo.GetCurrencyInfo(concentrationCurrencyID)
+            local finishingSlots = e.finishing or {}
+            local shownMats = math.min(#mats, #r.matIcons)
+            local shownFinishing = math.min(#finishingSlots, #r.finIcons)
+            local iconCount = shownMats + (concentrationInfo and 1 or 0) + shownFinishing
+            local spacing = 23
+            if iconCount > 6 then spacing = math.floor((X.result - X.mat - 32) / (iconCount - 1)) end
+            local position = 0
+            local function Place(ic)
+                ic:ClearAllPoints()
+                ic:SetPoint("LEFT", X.mat + 4 + position * spacing, 0)
+                ic:SetFrameLevel(r:GetFrameLevel() + 1 + position)
+                position = position + 1
+            end
+            r.mat:SetShown(iconCount == 0)
             for k, ic in ipairs(r.matIcons) do
                 local m = mats[k]
                 if m and m.itemID then
@@ -2395,21 +2598,19 @@ function PQ:Refresh()
                     ic.cnt:SetText(m.need)
                     ic.cnt:SetTextColor(1, short and .25 or 1, short and .25 or 1)
                     ic:SetAlpha(dim)
+                    Place(ic)
                     ic:Show()
                 else
                     ic.data = nil
                     ic:Hide()
                 end
             end
-            local concentrationInfo = concentrationCurrencyID and C_CurrencyInfo.GetCurrencyInfo(concentrationCurrencyID)
             if concentrationInfo then
-                local slot = math.min(#mats, #r.matIcons)
                 local have = concentrationInfo.quantity
                 local short = have == nil or have < concentrationCost
                 local ci = r.concIcon
                 ci.data = { currencyID = concentrationCurrencyID, need = concentrationCost, have = have }
-                ci:ClearAllPoints()
-                ci:SetPoint("LEFT", X.mat + 4 + slot * 23, 0)
+                Place(ci)
                 ci.tex:SetTexture(concentrationInfo.iconFileID)
                 ci.tex:SetDesaturated(short)
                 ci.tex:SetVertexColor(1, short and .35 or 1, short and .35 or 1)
@@ -2420,6 +2621,30 @@ function PQ:Refresh()
             else
                 r.concIcon.data = nil
                 r.concIcon:Hide()
+            end
+            for k, ic in ipairs(r.finIcons) do
+                local d = finishingSlots[k]
+                if d then
+                    ic.data = d
+                    if d.itemID then
+                        local have = ItemCount(d.itemID)
+                        local short = have < 1
+                        ic.tex:SetTexture(C_Item.GetItemIconByID(d.itemID))
+                        ic.tex:SetDesaturated(short)
+                        ic.tex:SetVertexColor(1, short and .35 or 1, short and .35 or 1)
+                        ic:SetAlpha(dim)
+                    else
+                        ic.tex:SetTexture("Interface\\PaperDoll\\UI-Backpack-EmptySlot")
+                        ic.tex:SetDesaturated(true)
+                        ic.tex:SetVertexColor(1, 1, 1)
+                        ic:SetAlpha(dim * .7)
+                    end
+                    Place(ic)
+                    ic:Show()
+                else
+                    ic.data = nil
+                    ic:Hide()
+                end
             end
             local state = StateOf(e, claimed)
             ApplyButtonState(r.btn, state, LabelOf(state, e))
@@ -2569,13 +2794,20 @@ end
 
 -- ---------- settings panel ----------
 EventUtil.ContinueOnAddOnLoaded(ADDON, function()
-    local category = Settings.RegisterVerticalLayoutCategory(TITLE)
+    local category, layout = Settings.RegisterVerticalLayoutCategory(TITLE)
+
+    local function AddSection(name)
+        if layout and CreateSettingsListSectionHeaderInitializer then
+            layout:AddInitializer(CreateSettingsListSectionHeaderInitializer(name))
+        end
+    end
 
     local function AddCheckbox(variable, name, tooltip, defaultValue, getValue, setValue)
         local setting = Settings.RegisterProxySetting(category, variable, Settings.VarType.Boolean, name, defaultValue, getValue, setValue)
         Settings.CreateCheckbox(category, setting, tooltip)
     end
 
+    AddSection("General")
     AddCheckbox("PATRONWORKBENCH_PROFIT_FILTER", "Profit filter",
         "Negative-profit orders stay visible but are excluded from the plan.", true,
         function() return DB().hideNonProfitable ~= false end,
@@ -2592,14 +2824,6 @@ EventUtil.ContinueOnAddOnLoaded(ADDON, function()
             if value then scroll:SetVerticalScroll(0) end
             if PQ:IsShown() then PQ:Refresh() end
         end)
-    AddCheckbox("PATRONWORKBENCH_CONCENTRATION", "Use concentration",
-        "Use concentration for the required quality or when it saves material cost. Off saves it for personal orders.", true,
-        function() return ConcMode() == "prefer" end,
-        function(value)
-            DB().concMode = value and "prefer" or "off"
-            wipe(planCache)
-            if PQ:IsShown() then Rebuild() end
-        end)
     AddCheckbox("PATRONWORKBENCH_ITEM_ICONS", "Show item icons",
         "Show the crafted item's icon in front of its name.", true,
         function() return DB().showItemIcons ~= false end,
@@ -2615,6 +2839,24 @@ EventUtil.ContinueOnAddOnLoaded(ADDON, function()
         "Show Patron Order Workbench messages in the chat, such as why an order could not be loaded or crafted.", false,
         function() return DB().debugMessages == true end,
         function(value) DB().debugMessages = value end)
+
+    AddSection("Additional Materials")
+    AddCheckbox("PATRONWORKBENCH_CONCENTRATION", "Use concentration",
+        "Use concentration for the required quality or when it saves material cost. Off saves it for personal orders.", true,
+        function() return ConcMode() == "prefer" end,
+        function(value)
+            DB().concMode = value and "prefer" or "off"
+            wipe(planCache)
+            if PQ:IsShown() then Rebuild() end
+        end)
+    AddCheckbox("PATRONWORKBENCH_FINISHING", "Add finishing reagents",
+        "Fill free finishing slots with soulbound Multicraft, Resourcefulness and Ingenuity reagents from your bags and banks. Ingenuity is used only with concentration, and a reagent that would miss the required quality is skipped. Click a reagent icon in the Materials column to change it for one order.", true,
+        function() return FinishingEnabled() end,
+        function(value)
+            DB().finishingReagents = value and true or false
+            wipe(planCache)
+            if PQ:IsShown() then Rebuild() end
+        end)
 
     Settings.RegisterAddOnCategory(category)
 end)
