@@ -7,7 +7,6 @@ import subprocess
 import sys
 
 TITLE = "Patron Order Workbench"
-REPOSITORY = "https://github.com/inxcitus/patron-workbench"
 
 
 def section(changelog, version):
@@ -45,9 +44,7 @@ def main():
     if not items:
         sys.exit(f"CHANGELOG.md has no entries for {version}")
     parts = [
-        f"<h3>{TITLE} v{html.escape(version)}</h3>",
-        f"<p>Released {release_date(version)}</p>",
-        f'<p><a href="{REPOSITORY}/blob/{version}/CHANGELOG.md">Full Release Notes</a> · <a href="{REPOSITORY}/releases">Previous Releases</a></p>',
+        f"<h3>{TITLE} v{html.escape(version)} ({release_date(version)})</h3>",
         "<ul>",
         *[f"<li>{inline(item)}</li>" for item in items],
         "</ul>",
