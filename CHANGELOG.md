@@ -4,6 +4,7 @@
 
 - Finishing reagents go to the orders you can craft with the most valuable materials first, the patron's materials included.
 - Multicraft reagents are no longer added: the extra items of a proc on a patron order are not yours to keep.
+- The release notes on CurseForge and in WowUp show only the latest version.
 
 ## 1.2.0
 

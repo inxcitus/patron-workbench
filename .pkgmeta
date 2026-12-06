@@ -1,6 +1,8 @@
 package-as: PatronWorkbench
 
-manual-changelog: CHANGELOG.md
+manual-changelog:
+  filename: RELEASE_NOTES.html
+  markup-type: html
 
 ignore:
   - README.md

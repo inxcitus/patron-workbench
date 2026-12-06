@@ -21,5 +21,8 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Release notes
+        run: python3 .github/scripts/release_notes.py "$GITHUB_REF_NAME" CHANGELOG.md RELEASE_NOTES.html
+
       - name: Package and release
         uses: BigWigsMods/packager@v2
