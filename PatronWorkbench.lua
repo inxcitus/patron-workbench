@@ -275,6 +275,10 @@ local FINISHING_REAGENTS = {
 -- Per-order slot choices for this session: nil = automatic, false = none, itemID = that reagent.
 local finishingChoices = {}
 
+for _, reagent in ipairs(FINISHING_REAGENTS) do
+    if C_Item.RequestLoadItemDataByID then C_Item.RequestLoadItemDataByID(reagent.itemID) end
+end
+
 local function FinishingEnabled()
     return DB().finishingReagents ~= false
 end
@@ -928,7 +932,8 @@ local function Analyze(order, sharedStock, concModeOverride)
         concentrationCurrencyID = concentrationOp and concentrationOp.concentrationCurrencyID
     end
 
-    -- Finishing reagents go on top of the chosen allocation; each one must keep the required quality.
+    -- Finishing reagents go on top of the chosen allocation and must keep the required quality. They are not
+    -- reserved across the queue: each order shows what it would get from the full stock when crafted next.
     local finishing, finishingMats = {}, {}
     local baseInfoCount = #operationInfos
     if not isRecraft and FinishingEnabled() then
@@ -947,7 +952,7 @@ local function Analyze(order, sharedStock, concModeOverride)
                 for _, reagent in ipairs(FINISHING_REAGENTS) do
                     if accepted[reagent.itemID] then
                         priceIDs[#priceIDs + 1] = reagent.itemID
-                        if Available(reagent.itemID) - (usedHere[reagent.itemID] or 0) >= qty then
+                        if ItemCount(reagent.itemID) - (usedHere[reagent.itemID] or 0) >= qty then
                             candidates[#candidates + 1] = reagent
                         end
                     end
@@ -979,7 +984,7 @@ local function Analyze(order, sharedStock, concModeOverride)
                                 operationInfos[#operationInfos + 1] = info
                                 usedHere[reagent.itemID] = (usedHere[reagent.itemID] or 0) + qty
                                 finishingMats[#finishingMats + 1] = {
-                                    itemID = reagent.itemID, need = qty, have = Available(reagent.itemID), finishing = true,
+                                    itemID = reagent.itemID, need = qty, have = ItemCount(reagent.itemID), finishing = true,
                                 }
                                 if trialOp then
                                     op = trialOp
@@ -1491,7 +1496,7 @@ local function RebuildNow()
         if (not e.excluded or e.wantConcentration) and (e.qualityOK ~= false or e.wantConcentration) then
             planning[#planning + 1] = e
             if e.useConcentration ~= e.wantConcentration then concentrationPlanChanged = true end
-            for _, m in ipairs(e.mats or {}) do
+            for _, m in ipairs(RegularMats(e.mats)) do
                 queuedNeed[m.itemID] = (queuedNeed[m.itemID] or 0) + m.need
             end
         end
@@ -1534,7 +1539,7 @@ local function RebuildNow()
 
         for _, e in ipairs(planning) do
             local stockAffected = false
-            for _, m in ipairs(e.mats or {}) do
+            for _, m in ipairs(RegularMats(e.mats)) do
                 if sharedStock[m.itemID] == nil then sharedStock[m.itemID] = ItemCount(m.itemID) end
                 if sharedStock[m.itemID] < m.have then stockAffected = true end
             end
@@ -1565,7 +1570,7 @@ local function RebuildNow()
             if plan then ApplyQueuePlan(e, plan) end
 
             if e.qualityOK ~= false then
-                for _, m in ipairs(e.mats or {}) do
+                for _, m in ipairs(RegularMats(e.mats)) do
                     if sharedStock[m.itemID] == nil then sharedStock[m.itemID] = ItemCount(m.itemID) end
                     sharedStock[m.itemID] = math.max(0, sharedStock[m.itemID] - m.need)
                 end
