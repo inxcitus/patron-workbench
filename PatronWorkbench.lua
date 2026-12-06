@@ -2798,42 +2798,38 @@ for _, region in ipairs({ PQ:GetRegions() }) do
 end
 
 -- ---------- ElvUI ----------
--- With ElvUI and its profession skin enabled, match the flat style of the rest of the profession window.
+-- With ElvUI and its profession skin enabled, the buttons and the dropdown take the ElvUI style.
 local elvSkinned = false
 local function ApplyElvUISkin()
     if elvSkinned or InCombatLockdown() or type(ElvUI) ~= "table" then return end
     local E = unpack(ElvUI)
     local S = E and E.GetModule and E:GetModule("Skins", true)
     local blizzard = E and E.private and E.private.skins and E.private.skins.blizzard
-    if not S or not blizzard or not blizzard.enable or blizzard.tradeskill == false then return end
+    if not S or not blizzard then return end
     elvSkinned = true
-    bodyBg:Hide()
-    body:CreateBackdrop("Transparent")
-    body.backdrop:ClearAllPoints()
-    body.backdrop:SetPoint("TOPLEFT", 3, -0.5)
-    body.backdrop:SetPoint("BOTTOMRIGHT", -4, 0)
-    S:HandleButton(b2)
-    S:HandleButton(craftNextButton)
-    for _, r in ipairs(rows) do
-        S:HandleButton(r.btn)
-        S:HandleButton(r.back)
+    if not blizzard.enable or blizzard.tradeskill == false then
+        Say("ElvUI profession skin is off, keeping the Blizzard style.")
+        return
     end
-    S:HandleDropDownBox(expansionDropdown, expansionDropdown:GetWidth())
-    if scroll.ScrollBar then S:HandleScrollBar(scroll.ScrollBar) end
-    for _, c in ipairs(cols) do
-        local header = c.button
-        header:CreateBackdrop("Transparent")
-        header.backdrop:SetPoint("BOTTOMRIGHT", -5, -2)
-        local highlight = header:GetHighlightTexture()
-        if highlight then
-            highlight:SetColorTexture(1, 1, 1, .1)
-            highlight:SetAllPoints(header.backdrop)
+    local ok, err = pcall(function()
+        S:HandleButton(b2)
+        S:HandleButton(craftNextButton)
+        for _, r in ipairs(rows) do
+            S:HandleButton(r.btn)
+            S:HandleButton(r.back)
         end
+        S:HandleDropDownBox(expansionDropdown, expansionDropdown:GetWidth())
+    end)
+    if ok then
+        Say("ElvUI style applied.")
+    else
+        Say("ElvUI style could not be applied: " .. tostring(err))
     end
-    statusColumn:CreateBackdrop("Transparent")
-    statusColumn.backdrop:SetPoint("BOTTOMRIGHT", 0, -2)
 end
 PQ:HookScript("OnShow", ApplyElvUISkin)
+EventUtil.RegisterOnceFrameEventAndCallback("PLAYER_ENTERING_WORLD", function()
+    C_Timer.After(1, ApplyElvUISkin)
+end)
 
 -- ---------- settings panel ----------
 EventUtil.ContinueOnAddOnLoaded(ADDON, function()
