@@ -263,10 +263,9 @@ local function ConcMode()
     return "prefer"
 end
 
--- Soulbound Midnight finishing reagents in fill priority: Multicraft, Resourcefulness, Ingenuity, higher rarity first.
+-- Soulbound Midnight finishing reagents in fill priority: Resourcefulness, then Ingenuity, higher rarity first.
+-- Multicraft is left out: the extra items of a proc on a patron order are not kept by the crafter.
 local FINISHING_REAGENTS = {
-    { itemID = 247724 }, -- Multicraft Manifold
-    { itemID = 247719 }, -- Multicraft Matrix
     { itemID = 247726 }, -- Resourceful Routing
     { itemID = 247725 }, -- Resourceful Rebar
     { itemID = 247788, ingenuity = true }, -- Ingenious Identity
@@ -932,71 +931,42 @@ local function Analyze(order, sharedStock, concModeOverride)
         concentrationCurrencyID = concentrationOp and concentrationOp.concentrationCurrencyID
     end
 
-    -- Finishing reagents go on top of the chosen allocation and must keep the required quality. They are not
-    -- reserved across the queue: each order shows what it would get from the full stock when crafted next.
-    local finishing, finishingMats = {}, {}
-    local baseInfoCount = #operationInfos
-    if not isRecraft and FinishingEnabled() then
-        operationInfos = CopyList(operationInfos)
-        local usedHere = {}
+    -- Finishing slots the crafter may fill; the reagents are assigned across the queue in RebuildNow.
+    local finishingSlots = {}
+    if not isRecraft then
         for _, slot in ipairs(schematic and schematic.reagentSlotSchematics or {}) do
             if SlotKind(slot) == "finishing" and not SlotIsCustomer(slot, supplied, false)
                 and not FinishingSlotLocked(slot, order.spellID) then
                 local qty = slot.quantityRequired or 1
                 if qty <= 0 then qty = 1 end
-                local accepted = {}
+                local accepted, candidates = {}, {}
                 for _, rg in ipairs(slot.reagents or {}) do
                     if rg.itemID then accepted[rg.itemID] = rg end
                 end
-                local candidates = {}
                 for _, reagent in ipairs(FINISHING_REAGENTS) do
                     if accepted[reagent.itemID] then
                         priceIDs[#priceIDs + 1] = reagent.itemID
-                        if ItemCount(reagent.itemID) - (usedHere[reagent.itemID] or 0) >= qty then
-                            candidates[#candidates + 1] = reagent
-                        end
+                        candidates[#candidates + 1] = { itemID = reagent.itemID, ingenuity = reagent.ingenuity, rg = accepted[reagent.itemID] }
                     end
                 end
                 if #candidates > 0 then
-                    local slotChoice = FinishingChoice(order.orderID, slot.dataSlotIndex)
-                    local entry = { dataSlotIndex = slot.dataSlotIndex, candidates = {}, choice = slotChoice }
-                    for _, reagent in ipairs(candidates) do
-                        entry.candidates[#entry.candidates + 1] = reagent.itemID
-                        local wanted
-                        if slotChoice == nil then
-                            wanted = not reagent.ingenuity or useConcentration
-                        else
-                            wanted = slotChoice == reagent.itemID
-                        end
-                        local info = wanted and not entry.itemID and ReagentInfo(accepted[reagent.itemID], qty, slot.dataSlotIndex)
-                        if info then
-                            local fits, trialOp, quality = true, nil, nil
-                            if minQ > 1 then
-                                local trial = CopyList(operationInfos)
-                                trial[#trial + 1] = info
-                                trialOp = OperationInfo(order.spellID, trial, order.orderID, useConcentration, isRecraft)
-                                quality = OperationQuality(trialOp)
-                                fits = quality ~= nil and quality >= minQ
-                                if fits and useConcentration then fits = CanAffordConcentration(trialOp) end
-                            end
-                            if fits then
-                                entry.itemID = reagent.itemID
-                                operationInfos[#operationInfos + 1] = info
-                                usedHere[reagent.itemID] = (usedHere[reagent.itemID] or 0) + qty
-                                finishingMats[#finishingMats + 1] = {
-                                    itemID = reagent.itemID, need = qty, have = ItemCount(reagent.itemID), finishing = true,
-                                }
-                                if trialOp then
-                                    op = trialOp
-                                    if useConcentration then reachQc = quality else reachQ = quality end
-                                end
-                            else
-                                entry.skipped = true
-                            end
-                        end
-                    end
-                    finishing[#finishing + 1] = entry
+                    finishingSlots[#finishingSlots + 1] = { dataSlotIndex = slot.dataSlotIndex, qty = qty, candidates = candidates }
                 end
+            end
+        end
+    end
+
+    -- Market value of the basic reagents the craft consumes, the patron's included: a Resourcefulness proc
+    -- returns saved reagents to the crafter whoever supplied them.
+    local reagentValue = cost
+    for _, entry in ipairs(order.reagents or {}) do
+        if entry.isBasicReagent ~= false then
+            local itemID = DescribeReagent(entry)
+            local quantity = tonumber(entry.reagentInfo and entry.reagentInfo.quantity) or tonumber(entry.quantity) or 0
+            if itemID and quantity > 0 then
+                priceIDs[#priceIDs + 1] = itemID
+                local p = Price(itemID)
+                if p then reagentValue = reagentValue + p * quantity end
             end
         end
     end
@@ -1012,7 +982,7 @@ local function Analyze(order, sharedStock, concModeOverride)
         local info = operationInfos[i]
         craftInfos[#craftInfos + 1] = info
         local itemID = info.reagent.itemID
-        if i > fixedEntryCount and i <= baseInfoCount and itemID then
+        if i > fixedEntryCount and itemID then
             needByID[itemID] = (needByID[itemID] or 0) + info.quantity
         end
     end
@@ -1022,7 +992,6 @@ local function Analyze(order, sharedStock, concModeOverride)
         mats[#mats + 1] = { itemID = itemID, need = qty, have = have }
         if qty > have then need[#need + 1] = { itemID = itemID, qty = qty - have } end
     end
-    Append(mats, finishingMats)
 
     local recipeInfo = RecipeInfo(order.spellID)
     local learned = (not recipeInfo) or recipeInfo.learned ~= false
@@ -1040,7 +1009,7 @@ local function Analyze(order, sharedStock, concModeOverride)
         qualityOK = qualityOK and learned, qualityKnown = qualityKnown, learned = learned, firstCraft = firstCraft,
         concentrationCost = resolvedConcentrationCost,
         concentrationCurrencyID = concentrationCurrencyID or (op and op.concentrationCurrencyID),
-        priceIDs = priceIDs, isRecraft = isRecraft, finishing = finishing,
+        priceIDs = priceIDs, isRecraft = isRecraft, finishingSlots = finishingSlots, reagentValue = reagentValue,
     }
 end
 
@@ -1219,6 +1188,67 @@ local function PlanFor(order)
     return plan
 end
 
+-- Fill an order's finishing slots from the shared stock. take(itemID, qty) returns the remaining count and,
+-- with qty > 0, consumes it. Each reagent must keep the required quality and the concentration affordable.
+local function AssignFinishing(e, take)
+    e.finishing = {}
+    if not FinishingEnabled() then return end
+    local minQ = e.minQ or 1
+    for _, slot in ipairs(e.finishingSlots or {}) do
+        local choice = FinishingChoice(e.order.orderID, slot.dataSlotIndex)
+        local entry = { dataSlotIndex = slot.dataSlotIndex, candidates = {}, choice = choice }
+        for _, candidate in ipairs(slot.candidates) do
+            if ItemCount(candidate.itemID) >= slot.qty then
+                entry.candidates[#entry.candidates + 1] = candidate.itemID
+                local wanted
+                if choice == nil then
+                    wanted = (not candidate.ingenuity or e.useConcentration) and take(candidate.itemID, 0) >= slot.qty
+                else
+                    wanted = choice == candidate.itemID
+                end
+                local info = wanted and not entry.itemID and ReagentInfo(candidate.rg, slot.qty, slot.dataSlotIndex)
+                if info then
+                    local fits, trialOp = true, nil
+                    if minQ > 1 then
+                        local trial = CopyList(e.operationInfos or {})
+                        trial[#trial + 1] = info
+                        trialOp = OperationInfo(e.order.spellID, trial, e.order.orderID, e.useConcentration, e.isRecraft)
+                        local quality = OperationQuality(trialOp)
+                        fits = quality ~= nil and quality >= minQ
+                        if fits and e.useConcentration then fits = CanAffordConcentration(trialOp) end
+                    end
+                    if fits then
+                        entry.itemID = candidate.itemID
+                        take(candidate.itemID, slot.qty)
+                        e.operationInfos = CopyList(e.operationInfos or {})
+                        e.operationInfos[#e.operationInfos + 1] = info
+                        e.craftInfos = CopyList(e.craftInfos or {})
+                        e.craftInfos[#e.craftInfos + 1] = info
+                        e.mats = CopyList(e.mats or {})
+                        e.mats[#e.mats + 1] = {
+                            itemID = candidate.itemID, need = slot.qty, have = ItemCount(candidate.itemID), finishing = true,
+                        }
+                        if trialOp and e.useConcentration and trialOp.concentrationCost then
+                            e.concentrationCost = trialOp.concentrationCost
+                        end
+                    else
+                        entry.skipped = true
+                    end
+                end
+            end
+        end
+        if #entry.candidates > 0 then e.finishing[#e.finishing + 1] = entry end
+    end
+end
+
+local function CanCraftNow(e)
+    if e.excluded or e.learned == false or e.qualityOK == false or e.qualityKnown == false then return false end
+    for _, m in ipairs(e.mats or {}) do
+        if (m.have or 0) < (m.need or 0) then return false end
+    end
+    return true
+end
+
 local Rebuild
 local SORT_COLUMNS = {
     name = { descending = false, value = function(e) return (e.name or ""):lower() end },
@@ -1363,7 +1393,7 @@ local function RebuildNow()
                 concentrationCurrencyID = plan.concentrationCurrencyID,
                 concentrationPlan = plan.concentrationPlan,
                 noConcentrationPlan = plan.noConcentrationPlan,
-                isRecraft = plan.isRecraft, finishing = plan.finishing,
+                isRecraft = plan.isRecraft, finishingSlots = plan.finishingSlots, reagentValue = plan.reagentValue,
                 excluded = IsOrderExcluded(o.orderID, commission + reward - plan.cost, plan.learned),
                 firstCraftAvailable = plan.firstCraft,
             }
@@ -1532,7 +1562,7 @@ local function RebuildNow()
             e.concentrationCost = plan.concentrationCost
             e.concentrationCurrencyID = plan.concentrationCurrencyID
             e.isRecraft = plan.isRecraft
-            e.finishing = plan.finishing
+            e.finishingSlots, e.reagentValue = plan.finishingSlots, plan.reagentValue
             e.priceAge, e.priceAgeUnknown, e.stalePrice, e.materialPriceApprox, e.rewardPriceApprox = PriceConfidence(e.order, e.mats)
             e.priceApprox = e.materialPriceApprox or e.rewardPriceApprox
         end
@@ -1577,6 +1607,28 @@ local function RebuildNow()
             end
         end
     end
+
+    -- Finishing reagents go to the orders that can be crafted now first, then by the value of the reagents
+    -- they consume, since Resourcefulness saves a share of exactly those.
+    local finishingStock = {}
+    local function TakeFinishing(itemID, qty)
+        if finishingStock[itemID] == nil then finishingStock[itemID] = ItemCount(itemID) end
+        if qty > 0 then finishingStock[itemID] = math.max(0, finishingStock[itemID] - qty) end
+        return finishingStock[itemID]
+    end
+    local finishingOrder = {}
+    for _, e in ipairs(orders) do
+        e.excluded = IsOrderExcluded(e.order.orderID, e.commission + e.reward - e.cost, e.learned)
+        e.canCraftNow = CanCraftNow(e)
+        finishingOrder[#finishingOrder + 1] = e
+    end
+    table.sort(finishingOrder, function(a, b)
+        if a.canCraftNow ~= b.canCraftNow then return a.canCraftNow end
+        local av, bv = tonumber(a.reagentValue) or 0, tonumber(b.reagentValue) or 0
+        if av ~= bv then return av > bv end
+        return tostring(a.order.orderID) < tostring(b.order.orderID)
+    end)
+    for _, e in ipairs(finishingOrder) do AssignFinishing(e, TakeFinishing) end
 
     for _, e in ipairs(orders) do
         e.marketProfit = e.commission + e.reward - e.cost
@@ -2889,7 +2941,7 @@ EventUtil.ContinueOnAddOnLoaded(ADDON, function()
             if PQ:IsShown() then Rebuild() end
         end)
     AddCheckbox("PATRONWORKBENCH_FINISHING", "Add finishing reagents",
-        "Fill free finishing slots with soulbound Multicraft, Resourcefulness and Ingenuity reagents from your bags and banks. Ingenuity is used only with concentration, and a reagent that would miss the required quality is skipped. Click a reagent icon in the Materials column to change it for one order.", true,
+        "Fill free finishing slots with soulbound Resourcefulness and Ingenuity reagents from your bags and banks, best ones first for the orders you can craft with the most valuable materials. Ingenuity is used only with concentration, and a reagent that would miss the required quality is skipped. Click a reagent icon in the Materials column to change it for one order.", true,
         function() return FinishingEnabled() end,
         function(value)
             DB().finishingReagents = value and true or false

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Finishing reagents go to the orders you can craft with the most valuable materials first, the patron's materials included.
+- Multicraft reagents are no longer added: the extra items of a proc on a patron order are not yours to keep.
+
 ## 1.2.0
 
 - New Add finishing reagents setting: free finishing slots get soulbound Multicraft, Resourcefulness and Ingenuity reagents from your bags and banks, shown in the Materials column. Click the icon to change it for one order.

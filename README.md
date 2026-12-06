@@ -12,7 +12,7 @@ A World of Warcraft addon that replaces the list in the **Patron** tab of the cr
 - Start, craft, cancel and complete an order from its row, with the same button names as the Blizzard order view, or use **Craft Next** for the next order you can craft right now, preferring orders whose materials the patron supplies, then the list order. Craft Next is only active while at least one order has all its materials.
 - Switch the expansion of the patron orders directly from the list.
 - Concentration is planned across all orders, for the required quality or a lower material cost.
-- Free finishing slots get your soulbound Multicraft, Resourcefulness and Ingenuity reagents, without breaking the required quality.
+- Free finishing slots get your soulbound Resourcefulness and Ingenuity reagents, best ones first for the orders with the most valuable materials, without breaking the required quality.
 - Prices come from [Auctionator](https://www.curseforge.com/wow/addons/auctionator) when it is installed.
 
 ## Installation
@@ -34,7 +34,7 @@ Press ESC, open **Options > AddOns > Patron Order Workbench**:
 **Additional Materials**
 
 - Use concentration
-- Add finishing reagents: fills free finishing slots with the soulbound Midnight reagents you have in your bags or banks - Multicraft first, then Resourcefulness, then Ingenuity (only with concentration), rarer ones first. A reagent that would miss the required quality is left out. Click a reagent icon in the Materials column to pick another one, or none, for that order.
+- Add finishing reagents: fills free finishing slots with the soulbound Midnight reagents you have in your bags or banks - Resourcefulness first, then Ingenuity (only with concentration), rarer ones first. Orders you can craft now get them before the others, and among those the orders whose materials are worth the most, the patron's included, since Resourcefulness returns a share of them to you. Multicraft reagents are not used: patron orders do not let you keep the extra items. A reagent that would miss the required quality is left out. Click a reagent icon in the Materials column to pick another one, or none, for that order.
 
 ![The Patron Order Workbench settings](assets/Settings.png)
 
