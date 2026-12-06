@@ -1861,12 +1861,15 @@ local function HasMaterialsNow(e)
 end
 
 local function NextCraftableEntry()
+    local fallback
     for _, candidate in ipairs(orders) do
         if not candidate.excluded and candidate.learned ~= false and candidate.qualityOK ~= false
             and candidate.qualityKnown ~= false and HasMaterialsNow(candidate) then
-            return candidate
+            if #(candidate.mats or {}) == 0 then return candidate end
+            fallback = fallback or candidate
         end
     end
+    return fallback
 end
 
 local function CanContinueClaimed(e, claimed)

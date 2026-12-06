@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Craft Next picks orders whose materials are all supplied by the patron first.
+
 ## 1.1.4
 
 - Renamed to Patron Order Workbench.
