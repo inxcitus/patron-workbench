@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.0
 
 - New Add finishing reagents setting: free finishing slots get soulbound Multicraft, Resourcefulness and Ingenuity reagents from your bags and banks, shown in the Materials column. Click the icon to change it for one order.
 - The settings are grouped into General and Additional Materials.
