@@ -90,8 +90,9 @@ end
 
 local function Money(c)
     if not c then return "-" end
-    local neg = c < 0
-    local s = C_CurrencyInfo.GetCoinTextureString(math.abs(math.floor(c)))
+    local silver = math.floor(math.abs(c) / 100 + 0.5)
+    local neg = c < 0 and silver > 0
+    local s = silver == 0 and "0|A:coin-silver:0:0|a" or C_CurrencyInfo.GetCoinTextureString(silver * 100)
     return neg and ("|cffff4040-" .. s .. "|r") or s
 end
 
