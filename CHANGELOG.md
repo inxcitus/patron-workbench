@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.5
 
 - Orders that can still raise your skill show the skill-up icon of the default UI after the item name, in the recipe's difficulty color. Hover it for the chance.
 
