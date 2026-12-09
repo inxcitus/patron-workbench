@@ -1033,6 +1033,20 @@ local EXPIRY_ATLAS = "worldquest-icon-clock"
 local NAME_BADGE_HEIGHT = 12
 local EXPIRY_WARNING_SECONDS = 2 * 60 * 60
 
+local SKILL_UP_BADGES = {
+    [Enum.TradeskillRelativeDifficulty.Easy] = { atlas = "Professions-Icon-Skill-Low", tooltip = PROFESSIONS_SKILL_UP_EASY },
+    [Enum.TradeskillRelativeDifficulty.Medium] = { atlas = "Professions-Icon-Skill-Medium", tooltip = PROFESSIONS_SKILL_UP_MEDIUM },
+    [Enum.TradeskillRelativeDifficulty.Optimal] = { atlas = "Professions-Icon-Skill-High", tooltip = PROFESSIONS_SKILL_UP_OPTIMAL },
+}
+
+local function SkillUpInfo(spellID)
+    local recipeInfo = C_TradeSkillUI.GetRecipeInfo(spellID)
+    if not (recipeInfo and recipeInfo.learned and recipeInfo.canSkillUp) then return nil end
+    local badge = SKILL_UP_BADGES[recipeInfo.relativeDifficulty]
+    if not badge then return nil end
+    return { atlas = badge.atlas, tooltip = badge.tooltip, difficulty = recipeInfo.relativeDifficulty, count = tonumber(recipeInfo.numSkillUps) or 0 }
+end
+
 local function OrderSecondsLeft(order)
     if not order or not order.expirationTime then return nil end
     return math.max(order.expirationTime - C_CraftingOrders.GetCraftingOrderTime(), 0)
@@ -1406,6 +1420,7 @@ local function RebuildNow()
                 isRecraft = plan.isRecraft, finishingSlots = plan.finishingSlots, reagentValue = plan.reagentValue,
                 excluded = IsOrderExcluded(o.orderID, commission + reward - plan.cost, plan.learned),
                 firstCraftAvailable = plan.firstCraft,
+                skillUp = SkillUpInfo(o.spellID),
             }
         end
     end
@@ -2321,11 +2336,20 @@ for i = 1, VISIBLE do
         local badge = CreateFrame("Frame", nil, r)
         badge:SetFrameLevel(r.itemHit:GetFrameLevel() + 1)
         badge.tex = badge:CreateTexture(nil, "ARTWORK")
-        badge.tex:SetAtlas(atlas, true)
-        local atlasWidth, atlasHeight = badge.tex:GetSize()
-        local iconScale = NAME_BADGE_HEIGHT / atlasHeight
-        badge:SetSize(atlasWidth * iconScale, NAME_BADGE_HEIGHT)
-        badge.tex:SetAllPoints()
+        badge.tex:SetPoint("LEFT")
+        badge.SetIcon = function(self, newAtlas, text)
+            self.tex:SetAtlas(newAtlas, true)
+            local atlasWidth, atlasHeight = self.tex:GetSize()
+            local iconWidth = atlasWidth * NAME_BADGE_HEIGHT / atlasHeight
+            self.tex:SetSize(iconWidth, NAME_BADGE_HEIGHT)
+            local width = iconWidth
+            if self.text then
+                self.text:SetText(text or "")
+                if text then width = width + 1 + self.text:GetUnboundedStringWidth() end
+            end
+            self:SetSize(width, NAME_BADGE_HEIGHT)
+        end
+        badge:SetIcon(atlas)
         badge:EnableMouse(true)
         badge:SetScript("OnEnter", onEnter)
         badge:SetScript("OnLeave", HideOwnedTooltip)
@@ -2345,6 +2369,15 @@ for i = 1, VISIBLE do
         GameTooltip:SetText("Expires in " .. SecondsToTime(math.max(secondsLeft, 60)), 1, .25, .25)
         GameTooltip:Show()
     end)
+    r.skillUpIcon = NameBadge(SKILL_UP_BADGES[Enum.TradeskillRelativeDifficulty.Optimal].atlas, function(self)
+        local skillUp = r.entry and r.entry.skillUp
+        if not (skillUp and skillUp.count > 0) then return end
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip_AddNormalLine(GameTooltip, skillUp.tooltip:format(skillUp.count))
+        GameTooltip:Show()
+    end)
+    r.skillUpIcon.text = r.skillUpIcon:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    r.skillUpIcon.text:SetPoint("LEFT", r.skillUpIcon.tex, "RIGHT", 1, 0)
     r.profit, r.mat = fs(X.profit, 112), fs(X.mat, 82)
     r.matIcons = {}
     for k = 1, 5 do
@@ -2522,6 +2555,7 @@ for i = 1, VISIBLE do
     r.itemHit:SetScript("OnMouseUp", OnRowClick)
     r.firstCraftIcon:SetScript("OnMouseUp", OnRowClick)
     r.expiryIcon:SetScript("OnMouseUp", OnRowClick)
+    r.skillUpIcon:SetScript("OnMouseUp", OnRowClick)
     SetQueueTooltip(r, function(self)
         local e = self.entry; if not e then return end
         GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
@@ -2624,7 +2658,7 @@ for i = 1, VISIBLE do
     local function UpdateHighlight()
         r.highlight:SetShown(r.entry ~= nil and r:IsMouseOver())
     end
-    for _, widget in ipairs({ r, r.itemHit, r.firstCraftIcon, r.expiryIcon, r.btn, r.back, r.concIcon, unpack(r.matIcons) }) do
+    for _, widget in ipairs({ r, r.itemHit, r.firstCraftIcon, r.skillUpIcon, r.expiryIcon, r.btn, r.back, r.concIcon, unpack(r.matIcons) }) do
         widget:HookScript("OnEnter", UpdateHighlight)
         widget:HookScript("OnLeave", UpdateHighlight)
     end
@@ -2668,9 +2702,17 @@ function PQ:Refresh()
             local secondsLeft = OrderSecondsLeft(e.order)
             local badges = {}
             if e.firstCraft then badges[#badges + 1] = r.firstCraftIcon end
+            if e.skillUp then
+                local showCount = e.skillUp.count > 1 and e.skillUp.difficulty == Enum.TradeskillRelativeDifficulty.Optimal
+                r.skillUpIcon:SetIcon(e.skillUp.atlas, showCount and tostring(e.skillUp.count) or nil)
+                local color = DifficultyColors and DifficultyColors[e.skillUp.difficulty]
+                if color then r.skillUpIcon.text:SetTextColor(color:GetRGB()) end
+                badges[#badges + 1] = r.skillUpIcon
+            end
             if secondsLeft and secondsLeft < EXPIRY_WARNING_SECONDS then badges[#badges + 1] = r.expiryIcon end
             r.firstCraftIcon:Hide()
             r.expiryIcon:Hide()
+            r.skillUpIcon:Hide()
             local badgesWidth = 0
             for _, badge in ipairs(badges) do badgesWidth = badgesWidth + badge:GetWidth() + 4 end
             local textWidth = nameWidth
@@ -2695,6 +2737,7 @@ function PQ:Refresh()
             r.itemIcon:SetAlpha(dim)
             r.firstCraftIcon:SetAlpha(dim)
             r.expiryIcon:SetAlpha(dim)
+            r.skillUpIcon:SetAlpha(dim)
             r.itemIcon:SetDesaturated(missing > 0)
             for _, fsn in ipairs({ r.name, r.profit, r.mat }) do fsn:SetAlpha(dim) end
             for _, ic in ipairs(r.icons) do ic:SetAlpha(dim) end

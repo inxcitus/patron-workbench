@@ -8,6 +8,7 @@ A World of Warcraft addon that replaces the list in the **Patron** tab of the cr
 
 - Each order shows the crafted item, required materials, rewards and estimated profit, sortable by column.
 - A learned recipe you have never crafted shows the first-craft icon after its name, on one of its orders.
+- A recipe that can still raise your skill shows the skill-up icon after its name.
 - An order with less than 2 hours left shows a clock after its name.
 - Materials you are missing are shown in red, and an order you cannot craft with what is in your bags is grayed out.
 - Click an order to open it in the Blizzard order view.

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Orders that can still raise your skill show the skill-up icon of the default UI after the item name, in the recipe's difficulty color. Hover it for the chance.
+
 ## 1.2.4
 
 - The top bar shows how many orders you can craft right now, their total profit and the concentration they use.
