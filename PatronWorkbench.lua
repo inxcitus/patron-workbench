@@ -2036,16 +2036,45 @@ local function HasMaterialsNow(e)
     return true
 end
 
+local function IsCraftNextCandidate(e)
+    return not e.excluded and e.learned ~= false and e.qualityOK ~= false
+        and e.qualityKnown ~= false and HasMaterialsNow(e)
+end
+
 local function NextCraftableEntry()
     local fallback
     for _, candidate in ipairs(orders) do
-        if not candidate.excluded and candidate.learned ~= false and candidate.qualityOK ~= false
-            and candidate.qualityKnown ~= false and HasMaterialsNow(candidate) then
+        if IsCraftNextCandidate(candidate) then
             if #RegularMats(candidate.mats) == 0 then return candidate end
             fallback = fallback or candidate
         end
     end
     return fallback
+end
+
+local function TotalsText()
+    local count, profit, concentration, approx, concentrationIcon = 0, 0, 0, false, nil
+    for _, e in ipairs(orders) do
+        if IsCraftNextCandidate(e) then
+            count = count + 1
+            profit = profit + (e.profit or 0)
+            approx = approx or e.unk or e.priceApprox or false
+            local concentrationCost = e.useConcentration and tonumber(e.concentrationCost) or 0
+            if concentrationCost > 0 then
+                concentration = concentration + concentrationCost
+                local currencyID = ConcentrationCurrencyID(e.concentrationCurrencyID)
+                local info = currencyID and C_CurrencyInfo.GetCurrencyInfo(currencyID)
+                concentrationIcon = concentrationIcon or (info and info.iconFileID)
+            end
+        end
+    end
+    if count == 0 then return "" end
+    local parts = { count .. " craftable", (approx and "~" or "") .. Money(profit) }
+    if concentration > 0 then
+        local icon = concentrationIcon and ("|T" .. concentrationIcon .. ":0|t ") or "Conc. "
+        parts[#parts + 1] = icon .. concentration
+    end
+    return table.concat(parts, "  ·  ")
 end
 
 local function CanContinueClaimed(e, claimed)
@@ -2816,6 +2845,7 @@ function PQ:Refresh()
         end
         if self.craftNextButton:IsEnabled() ~= enabled then self.craftNextButton:SetEnabled(enabled) end
     end
+    if self.totalsText then self.totalsText:SetText(TotalsText()) end
 end
 
 local craftNextButton = CreateFrame("Button", nil, PQ, "SecureActionButtonTemplate, UIPanelButtonTemplate")
@@ -2888,6 +2918,13 @@ expansionDropdown:SetupMenu(function(_, rootDescription)
             IsSelectedExpansion, SelectExpansion, info)
     end
 end)
+
+local totalsText = PQ:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+totalsText:SetPoint("LEFT", expansionDropdown, "RIGHT", 12, 0)
+totalsText:SetPoint("RIGHT", b2, "LEFT", -8, 0)
+totalsText:SetJustifyH("LEFT")
+totalsText:SetWordWrap(false)
+PQ.totalsText = totalsText
 
 EventRegistry:RegisterCallback("Professions.ProfessionSelected", function()
     expansionDropdown:GenerateMenu()

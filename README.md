@@ -13,6 +13,7 @@ A World of Warcraft addon that replaces the list in the **Patron** tab of the cr
 - Click an order to open it in the Blizzard order view.
 - Start, craft, cancel and complete an order from its row, with the same button names as the Blizzard order view, or use **Craft Next** for the next order you can craft right now, preferring orders whose materials the patron supplies, then the list order. Craft Next is only active while at least one order has all its materials.
 - Switch the expansion of the patron orders directly from the list.
+- The top bar totals the orders you can craft right now: how many, their profit and the concentration they use.
 - Concentration is planned across all orders, for the required quality or a lower material cost.
 - Free finishing slots get your soulbound Resourcefulness and Ingenuity reagents, best ones first for the orders with the most valuable materials, without breaking the required quality.
 - Prices come from [Auctionator](https://www.curseforge.com/wow/addons/auctionator) when it is installed.

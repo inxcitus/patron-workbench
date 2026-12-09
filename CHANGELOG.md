@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The top bar shows how many orders you can craft right now, their total profit and the concentration they use.
+
 ## 1.2.3
 
 - Orders with less than 2 hours left show a clock after the item name. Hover it for the exact time left.
