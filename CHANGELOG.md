@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.3
 
 - Orders with less than 2 hours left show a clock after the item name. Hover it for the exact time left.
 - New Show profit percentage setting, off by default. The percentage after the profit is now only shown with it on.
