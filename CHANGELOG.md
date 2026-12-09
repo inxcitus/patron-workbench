@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.4
 
 - The top bar shows how many orders you can craft right now, their total profit and the concentration they use.
 
