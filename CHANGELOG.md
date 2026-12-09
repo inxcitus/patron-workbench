@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Orders whose recipe you have never crafted show the first-craft icon of the default UI after the item name. Hover it for the first-craft bonus.
+
 ## 1.2.1
 
 - Finishing reagents go to the orders you can craft with the most valuable materials first, the patron's materials included.

@@ -7,6 +7,7 @@ A World of Warcraft addon that replaces the list in the **Patron** tab of the cr
 ## Features
 
 - Each order shows the crafted item, required materials, rewards and estimated profit, sortable by column.
+- A recipe you have never crafted shows the first-craft icon after its name, on one of its orders.
 - Materials you are missing are shown in red, and an order you cannot craft with what is in your bags is grayed out.
 - Click an order to open it in the Blizzard order view.
 - Start, craft, cancel and complete an order from its row, with the same button names as the Blizzard order view, or use **Craft Next** for the next order you can craft right now, preferring orders whose materials the patron supplies, then the list order. Craft Next is only active while at least one order has all its materials.

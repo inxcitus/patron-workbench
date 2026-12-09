@@ -1028,6 +1028,8 @@ local function RewardValue(order)
     return v
 end
 
+local FIRST_CRAFT_ATLAS = "professions_icon_firsttimecraft"
+
 local function OrderResults(order, firstCraft, profession)
     local results = {}
     for _, rw in ipairs(order.npcOrderRewards or {}) do
@@ -1412,6 +1414,7 @@ local function RebuildNow()
         end
     end
     for _, e in pairs(firstCraftCandidates) do
+        e.firstCraft = true
         e.results = OrderResults(e.order, true, profession)
     end
     for _, e in ipairs(orders) do
@@ -2277,6 +2280,21 @@ for i = 1, VISIBLE do
         end
         GameTooltip:Show()
     end)
+    r.firstCraftIcon = CreateFrame("Frame", nil, r)
+    r.firstCraftIcon:SetFrameLevel(r.itemHit:GetFrameLevel() + 1)
+    r.firstCraftIcon.tex = r.firstCraftIcon:CreateTexture(nil, "ARTWORK")
+    r.firstCraftIcon.tex:SetAtlas(FIRST_CRAFT_ATLAS, true)
+    r.firstCraftIcon.tex:SetPoint("CENTER")
+    r.firstCraftIcon:SetSize(r.firstCraftIcon.tex:GetSize())
+    r.firstCraftIcon:EnableMouse(true)
+    r.firstCraftIcon:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:SetText(PROFESSIONS_FIRST_CRAFT)
+        GameTooltip:AddLine(PROFESSIONS_FIRST_CRAFT_DESCRIPTION, 1, 1, 1, true)
+        GameTooltip:Show()
+    end)
+    r.firstCraftIcon:SetScript("OnLeave", HideOwnedTooltip)
+    r.firstCraftIcon:Hide()
     r.profit, r.mat = fs(X.profit, 112), fs(X.mat, 82)
     r.matIcons = {}
     for k = 1, 5 do
@@ -2452,6 +2470,7 @@ for i = 1, VISIBLE do
     end
     r:SetScript("OnMouseUp", OnRowClick)
     r.itemHit:SetScript("OnMouseUp", OnRowClick)
+    r.firstCraftIcon:SetScript("OnMouseUp", OnRowClick)
     SetQueueTooltip(r, function(self)
         local e = self.entry; if not e then return end
         GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
@@ -2554,7 +2573,7 @@ for i = 1, VISIBLE do
     local function UpdateHighlight()
         r.highlight:SetShown(r.entry ~= nil and r:IsMouseOver())
     end
-    for _, widget in ipairs({ r, r.itemHit, r.btn, r.back, r.concIcon, unpack(r.matIcons) }) do
+    for _, widget in ipairs({ r, r.itemHit, r.firstCraftIcon, r.btn, r.back, r.concIcon, unpack(r.matIcons) }) do
         widget:HookScript("OnEnter", UpdateHighlight)
         widget:HookScript("OnLeave", UpdateHighlight)
     end
@@ -2594,11 +2613,22 @@ function PQ:Refresh()
             if showIcon then r.itemIcon:SetTexture(e.outputIcon) end
             r.name:ClearAllPoints()
             r.name:SetPoint("LEFT", showIcon and X.name + 28 or X.name, 0)
-            r.name:SetWidth(X.mat - X.name - (showIcon and 36 or 8))
+            local nameWidth = X.mat - X.name - (showIcon and 36 or 8)
+            r.firstCraftIcon:SetShown(e.firstCraft == true)
+            if e.firstCraft then
+                local iconWidth = r.firstCraftIcon:GetWidth() + 4
+                local textWidth = math.min(r.name:GetUnboundedStringWidth(), nameWidth - iconWidth)
+                r.name:SetWidth(textWidth)
+                r.firstCraftIcon:ClearAllPoints()
+                r.firstCraftIcon:SetPoint("LEFT", r.name, "LEFT", textWidth + 4, 0)
+            else
+                r.name:SetWidth(nameWidth)
+            end
             local missing = 0
             for _, m in ipairs(e.mats or {}) do missing = missing + math.max(0, m.need - m.have) end
             local dim = (e.excluded or missing > 0) and 0.4 or 1
             r.itemIcon:SetAlpha(dim)
+            r.firstCraftIcon:SetAlpha(dim)
             r.itemIcon:SetDesaturated(missing > 0)
             for _, fsn in ipairs({ r.name, r.profit, r.mat }) do fsn:SetAlpha(dim) end
             for _, ic in ipairs(r.icons) do ic:SetAlpha(dim) end
