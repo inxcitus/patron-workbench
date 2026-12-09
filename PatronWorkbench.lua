@@ -1405,7 +1405,7 @@ local function RebuildNow()
     -- Show first-craft Moxie once per recipe, not once per queued order.
     local firstCraftCandidates = {}
     for _, e in ipairs(orders) do
-        if e.firstCraftAvailable then
+        if e.firstCraftAvailable and e.learned ~= false then
             local key = tostring(e.order.spellID)
             local current = firstCraftCandidates[key]
             if not current or (current.excluded and not e.excluded)

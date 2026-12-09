@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- Orders whose recipe you have never crafted show the first-craft icon of the default UI after the item name. Hover it for the first-craft bonus.
+- Orders whose learned recipe you have never crafted show the first-craft icon of the default UI after the item name. Hover it for the first-craft bonus.
+- The first-craft Moxie is no longer shown for unlearned recipes.
 
 ## 1.2.1
 
