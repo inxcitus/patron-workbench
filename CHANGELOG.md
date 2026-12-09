@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Orders with less than 2 hours left show a clock after the item name. Hover it for the exact time left.
+- New Show profit percentage setting, off by default. The percentage after the profit is now only shown with it on.
+
 ## 1.2.2
 
 - Orders whose learned recipe you have never crafted show the first-craft icon of the default UI after the item name. Hover it for the first-craft bonus.

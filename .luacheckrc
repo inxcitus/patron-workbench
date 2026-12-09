@@ -26,6 +26,7 @@ read_globals = {
     "PROFESSIONS_CRAFTING_RECRAFT",
     "PROFESSIONS_FIRST_CRAFT",
     "PROFESSIONS_FIRST_CRAFT_DESCRIPTION",
+    "SecondsToTime",
     "CREATE_PROFESSION",
     "HandleModifiedItemClick",
     "Auctionator",

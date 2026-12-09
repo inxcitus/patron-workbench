@@ -1029,7 +1029,14 @@ local function RewardValue(order)
 end
 
 local FIRST_CRAFT_ATLAS = "professions_icon_firsttimecraft"
-local FIRST_CRAFT_ICON_HEIGHT = 12
+local EXPIRY_ATLAS = "worldquest-icon-clock"
+local NAME_BADGE_HEIGHT = 12
+local EXPIRY_WARNING_SECONDS = 2 * 60 * 60
+
+local function OrderSecondsLeft(order)
+    if not order or not order.expirationTime then return nil end
+    return math.max(order.expirationTime - C_CraftingOrders.GetCraftingOrderTime(), 0)
+end
 
 local function OrderResults(order, firstCraft, profession)
     local results = {}
@@ -2281,23 +2288,34 @@ for i = 1, VISIBLE do
         end
         GameTooltip:Show()
     end)
-    r.firstCraftIcon = CreateFrame("Frame", nil, r)
-    r.firstCraftIcon:SetFrameLevel(r.itemHit:GetFrameLevel() + 1)
-    r.firstCraftIcon.tex = r.firstCraftIcon:CreateTexture(nil, "ARTWORK")
-    r.firstCraftIcon.tex:SetAtlas(FIRST_CRAFT_ATLAS, true)
-    local atlasWidth, atlasHeight = r.firstCraftIcon.tex:GetSize()
-    local iconScale = FIRST_CRAFT_ICON_HEIGHT / atlasHeight
-    r.firstCraftIcon:SetSize(atlasWidth * iconScale, FIRST_CRAFT_ICON_HEIGHT)
-    r.firstCraftIcon.tex:SetAllPoints()
-    r.firstCraftIcon:EnableMouse(true)
-    r.firstCraftIcon:SetScript("OnEnter", function(self)
+    local function NameBadge(atlas, onEnter)
+        local badge = CreateFrame("Frame", nil, r)
+        badge:SetFrameLevel(r.itemHit:GetFrameLevel() + 1)
+        badge.tex = badge:CreateTexture(nil, "ARTWORK")
+        badge.tex:SetAtlas(atlas, true)
+        local atlasWidth, atlasHeight = badge.tex:GetSize()
+        local iconScale = NAME_BADGE_HEIGHT / atlasHeight
+        badge:SetSize(atlasWidth * iconScale, NAME_BADGE_HEIGHT)
+        badge.tex:SetAllPoints()
+        badge:EnableMouse(true)
+        badge:SetScript("OnEnter", onEnter)
+        badge:SetScript("OnLeave", HideOwnedTooltip)
+        badge:Hide()
+        return badge
+    end
+    r.firstCraftIcon = NameBadge(FIRST_CRAFT_ATLAS, function(self)
         GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
         GameTooltip:SetText(PROFESSIONS_FIRST_CRAFT)
         GameTooltip:AddLine(PROFESSIONS_FIRST_CRAFT_DESCRIPTION, 1, 1, 1, true)
         GameTooltip:Show()
     end)
-    r.firstCraftIcon:SetScript("OnLeave", HideOwnedTooltip)
-    r.firstCraftIcon:Hide()
+    r.expiryIcon = NameBadge(EXPIRY_ATLAS, function(self)
+        local secondsLeft = r.entry and OrderSecondsLeft(r.entry.order)
+        if not secondsLeft then return end
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:SetText("Expires in " .. SecondsToTime(math.max(secondsLeft, 60)), 1, .25, .25)
+        GameTooltip:Show()
+    end)
     r.profit, r.mat = fs(X.profit, 112), fs(X.mat, 82)
     r.matIcons = {}
     for k = 1, 5 do
@@ -2474,6 +2492,7 @@ for i = 1, VISIBLE do
     r:SetScript("OnMouseUp", OnRowClick)
     r.itemHit:SetScript("OnMouseUp", OnRowClick)
     r.firstCraftIcon:SetScript("OnMouseUp", OnRowClick)
+    r.expiryIcon:SetScript("OnMouseUp", OnRowClick)
     SetQueueTooltip(r, function(self)
         local e = self.entry; if not e then return end
         GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
@@ -2576,7 +2595,7 @@ for i = 1, VISIBLE do
     local function UpdateHighlight()
         r.highlight:SetShown(r.entry ~= nil and r:IsMouseOver())
     end
-    for _, widget in ipairs({ r, r.itemHit, r.firstCraftIcon, r.btn, r.back, r.concIcon, unpack(r.matIcons) }) do
+    for _, widget in ipairs({ r, r.itemHit, r.firstCraftIcon, r.expiryIcon, r.btn, r.back, r.concIcon, unpack(r.matIcons) }) do
         widget:HookScript("OnEnter", UpdateHighlight)
         widget:HookScript("OnLeave", UpdateHighlight)
     end
@@ -2617,27 +2636,42 @@ function PQ:Refresh()
             r.name:ClearAllPoints()
             r.name:SetPoint("LEFT", showIcon and X.name + 28 or X.name, 0)
             local nameWidth = X.mat - X.name - (showIcon and 36 or 8)
-            r.firstCraftIcon:SetShown(e.firstCraft == true)
-            if e.firstCraft then
-                local iconWidth = r.firstCraftIcon:GetWidth() + 4
-                local textWidth = math.min(r.name:GetUnboundedStringWidth(), nameWidth - iconWidth)
-                r.name:SetWidth(textWidth)
-                r.firstCraftIcon:ClearAllPoints()
-                r.firstCraftIcon:SetPoint("LEFT", r.name, "LEFT", textWidth + 4, 0)
-            else
-                r.name:SetWidth(nameWidth)
+            local secondsLeft = OrderSecondsLeft(e.order)
+            local badges = {}
+            if e.firstCraft then badges[#badges + 1] = r.firstCraftIcon end
+            if secondsLeft and secondsLeft < EXPIRY_WARNING_SECONDS then badges[#badges + 1] = r.expiryIcon end
+            r.firstCraftIcon:Hide()
+            r.expiryIcon:Hide()
+            local badgesWidth = 0
+            for _, badge in ipairs(badges) do badgesWidth = badgesWidth + badge:GetWidth() + 4 end
+            local textWidth = nameWidth
+            if #badges > 0 then
+                textWidth = math.min(r.name:GetUnboundedStringWidth(), nameWidth - badgesWidth)
+            end
+            r.name:SetWidth(textWidth)
+            local previous
+            for _, badge in ipairs(badges) do
+                badge:ClearAllPoints()
+                if previous then
+                    badge:SetPoint("LEFT", previous, "RIGHT", 4, 0)
+                else
+                    badge:SetPoint("LEFT", r.name, "LEFT", textWidth + 4, 0)
+                end
+                badge:Show()
+                previous = badge
             end
             local missing = 0
             for _, m in ipairs(e.mats or {}) do missing = missing + math.max(0, m.need - m.have) end
             local dim = (e.excluded or missing > 0) and 0.4 or 1
             r.itemIcon:SetAlpha(dim)
             r.firstCraftIcon:SetAlpha(dim)
+            r.expiryIcon:SetAlpha(dim)
             r.itemIcon:SetDesaturated(missing > 0)
             for _, fsn in ipairs({ r.name, r.profit, r.mat }) do fsn:SetAlpha(dim) end
             for _, ic in ipairs(r.icons) do ic:SetAlpha(dim) end
             local estimatePrefix = (e.unk or e.priceApprox) and "~" or ""
             local roi = ""
-            if e.cost > 0 and not e.unk then
+            if DB().showRoi == true and e.cost > 0 and not e.unk then
                 local pct = e.profit / e.cost * 100
                 roi = string.format(" |cff%s(%d%%)|r", pct >= 0 and "80c080" or "c08080", pct)
             end
@@ -2953,6 +2987,13 @@ EventUtil.ContinueOnAddOnLoaded(ADDON, function()
         function() return DB().showItemIcons ~= false end,
         function(value)
             DB().showItemIcons = value
+            if PQ:IsShown() then PQ:Refresh() end
+        end)
+    AddCheckbox("PATRONWORKBENCH_ROI", "Show profit percentage",
+        "Show the profit as a percentage of the materials you supply, after the profit.", false,
+        function() return DB().showRoi == true end,
+        function(value)
+            DB().showRoi = value
             if PQ:IsShown() then PQ:Refresh() end
         end)
     AddCheckbox("PATRONWORKBENCH_TOOLTIPS", "Show tooltips",
