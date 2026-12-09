@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.6
 
 - Amounts are rounded to the nearest silver and shown without copper.
 
