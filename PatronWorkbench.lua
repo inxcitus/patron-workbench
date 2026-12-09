@@ -1029,6 +1029,7 @@ local function RewardValue(order)
 end
 
 local FIRST_CRAFT_ATLAS = "professions_icon_firsttimecraft"
+local FIRST_CRAFT_ICON_HEIGHT = 12
 
 local function OrderResults(order, firstCraft, profession)
     local results = {}
@@ -2284,8 +2285,10 @@ for i = 1, VISIBLE do
     r.firstCraftIcon:SetFrameLevel(r.itemHit:GetFrameLevel() + 1)
     r.firstCraftIcon.tex = r.firstCraftIcon:CreateTexture(nil, "ARTWORK")
     r.firstCraftIcon.tex:SetAtlas(FIRST_CRAFT_ATLAS, true)
-    r.firstCraftIcon.tex:SetPoint("CENTER")
-    r.firstCraftIcon:SetSize(r.firstCraftIcon.tex:GetSize())
+    local atlasWidth, atlasHeight = r.firstCraftIcon.tex:GetSize()
+    local iconScale = FIRST_CRAFT_ICON_HEIGHT / atlasHeight
+    r.firstCraftIcon:SetSize(atlasWidth * iconScale, FIRST_CRAFT_ICON_HEIGHT)
+    r.firstCraftIcon.tex:SetAllPoints()
     r.firstCraftIcon:EnableMouse(true)
     r.firstCraftIcon:SetScript("OnEnter", function(self)
         GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
