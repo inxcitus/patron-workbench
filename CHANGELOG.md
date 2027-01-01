@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.3.0
 
 - The orders of all expansions are shown on one page, with a header per expansion that shows its orders and concentration. Click a header to fold its section, or pick a single expansion from the menu as before.
 - Concentration is planned separately for each expansion.
