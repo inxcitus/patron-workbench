@@ -52,6 +52,7 @@ read_globals = {
     "FauxScrollFrame_Update",
     "GameTooltip",
     "GetCVarBool",
+    "GetLocale",
     "GetTime",
     "InCombatLockdown",
     "UnitCastingInfo",

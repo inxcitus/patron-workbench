@@ -1,7 +1,7 @@
 ## Interface: 120107
 ## Title: Patron Order Workbench
 ## Notes: Replaces the Patron tab of the crafting orders with a sortable list showing profit, materials and rewards, and crafts orders in a few clicks.
-## Notes-deDE: Ersetzt den Auftraggeber-Reiter der Handwerksaufträge durch eine sortierbare Liste mit Gewinn, Materialien und Belohnungen und stellt Aufträge mit wenigen Klicks her.
+## Notes-deDE: Ersetzt den Reiter „Kunde“ der Handwerksaufträge durch eine sortierbare Liste mit Gewinn, Materialien und Belohnungen und stellt Aufträge mit wenigen Klicks her.
 ## Author: inexcitus
 ## Version: @project-version@
 ## Category: Professions
@@ -12,4 +12,6 @@
 ## X-Credits: Based on PatronQueue by Rolandes-BurningBlade. Layout inspired by Patron Offers by foxlit.
 ## X-Curse-Project-ID: 1839436
 
+Locales\enUS.lua
+Locales\deDE.lua
 PatronWorkbench.lua
