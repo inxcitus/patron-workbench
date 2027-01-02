@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.3.1
 
 - Fixed: the list stayed on loading when the profession window was opened again.
 - Fixed: the button for the next order always went through Midnight before Khaz Algar. It now picks the best order across all expansions, by the column the list is sorted by.
