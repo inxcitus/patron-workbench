@@ -12,7 +12,7 @@ A World of Warcraft addon that replaces the list in the **Patron** tab of the cr
 - An order with less than 2 hours left shows a clock after its name.
 - Materials you are missing are shown in red, and an order you cannot craft with what is in your bags is grayed out.
 - Click an order to open it in the Blizzard order view.
-- Start, craft, cancel and complete an order from its row, with the same button names as the Blizzard order view, or use **Craft Next** for the next order you can craft right now, preferring orders whose materials the patron supplies, then the list order. Craft Next is only active while at least one order has all its materials.
+- Start, craft, cancel and complete an order from its row, with the same button names as the Blizzard order view, or use **Craft Next** for the next order you can craft right now, preferring orders whose materials the patron supplies, then the sort order of the list across all expansions. Craft Next is only active while at least one order has all its materials.
 - See the orders of all expansions on one page, with a header per expansion that shows its orders and concentration and folds its section, or pick a single expansion from the menu above the list.
 - The top bar totals the orders you can craft right now: how many, their profit and, for a single expansion, the concentration they use.
 - Concentration is planned across all orders of an expansion, for the required quality or a lower material cost.

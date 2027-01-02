@@ -1328,6 +1328,22 @@ local SORT_COLUMNS = {
     end },
 }
 
+local function SortsBefore(a, b)
+    local db = DB()
+    local getValue = SORT_COLUMNS[db.orderSortColumn].value
+    local av, bv = getValue(a), getValue(b)
+    if av ~= bv then
+        if av == nil then return false end
+        if bv == nil then return true end
+        if db.orderSortDescending then return av > bv end
+        return av < bv
+    end
+    if (a.unk == true) ~= (b.unk == true) then return not a.unk end
+    local an, bn = (a.name or ""):lower(), (b.name or ""):lower()
+    if an ~= bn then return an < bn end
+    return tostring(a.order.orderID) < tostring(b.order.orderID)
+end
+
 local function SortOrders()
     local db = DB()
     local column = db.orderSortColumn
@@ -1356,21 +1372,9 @@ local function SortOrders()
         db.pinnedClaimedOrderPosition = nil
     end
 
-    local getValue = SORT_COLUMNS[column].value
-    local descending = db.orderSortDescending
     table.sort(orders, function(a, b)
         if a.expansionRank ~= b.expansionRank then return a.expansionRank < b.expansionRank end
-        local av, bv = getValue(a), getValue(b)
-        if av ~= bv then
-            if av == nil then return false end
-            if bv == nil then return true end
-            if descending then return av > bv end
-            return av < bv
-        end
-        if (a.unk == true) ~= (b.unk == true) then return not a.unk end
-        local an, bn = (a.name or ""):lower(), (b.name or ""):lower()
-        if an ~= bn then return an < bn end
-        return tostring(a.order.orderID) < tostring(b.order.orderID)
+        return SortsBefore(a, b)
     end)
 
     if pinnedEntry then
@@ -1766,12 +1770,34 @@ local function UpdateStates()
     C_Timer.After(0, ApplyStates)
 end
 
+-- The game returns the orders of the selected expansion. It is only switched for the moment of a request, and the
+-- Blizzard page does not get to see it: refreshing that page from here would block clicks on bag items.
+local function RestoreSkillLine()
+    local away = PQ.awayLine
+    if not away then return end
+    PQ.awayLine = nil
+    if SkillLineID() == away then C_TradeSkillUI.SetProfessionChildSkillLineID(PQ.homeLine) end
+    local page = ProfessionsFrame.OrdersPage
+    if page:IsVisible() then page:RegisterEvent("TRADE_SKILL_LIST_UPDATE") end
+end
+
+local function SelectSkillLine(id)
+    RestoreSkillLine()
+    local home = SkillLineID()
+    if home == id then return end
+    PQ.homeLine, PQ.awayLine = home, id
+    ProfessionsFrame.OrdersPage:UnregisterEvent("TRADE_SKILL_LIST_UPDATE")
+    C_TradeSkillUI.SetProfessionChildSkillLineID(id)
+end
+
 local function SendOrderRequest(offset, token)
     local prof = PQ.profession or CurrentProfession()
     if not prof then return end
     if activeCallback and activeCallback.Cancel then activeCallback:Cancel() end
     local cb = MakeCallback(function(result, _, _, expectMoreRows, respOffset)
         if token ~= requestToken then return end
+        local page = C_CraftingOrders.GetCrafterOrders() or {}
+        RestoreSkillLine()
         local okResult = Enum.CraftingOrderResult and Enum.CraftingOrderResult.Ok
         local throttle = Enum.CraftingOrderResult and (
             result == Enum.CraftingOrderResult.ThrottleViolation or result == Enum.CraftingOrderResult.Timeout)
@@ -1786,13 +1812,12 @@ local function SendOrderRequest(offset, token)
                 return
             end
             Say(L["Could not load patron orders (%s). Click Refresh to try again."]:format(ResultName(result)))
-            if PQ.expansionLoad then PQ:LoadNextExpansion() else PQ:SetLoading(false) end
+            PQ.expansionLoad.failed = true
+            PQ:LoadNextExpansion()
             return
         end
         PQ.requestRetries = 0
-        local page = C_CraftingOrders.GetCrafterOrders() or {}
-        PQ.fetched = PQ.fetched or {}
-        Append(PQ.expansionLoad and PQ.expansionLoad.orders or PQ.fetched, page)
+        Append(PQ.expansionLoad.orders, page)
         local nextOffset = (tonumber(respOffset) or offset or 0) + #page
         if expectMoreRows and #page > 0 and nextOffset > (offset or 0) then
             C_Timer.After(0.05, function()
@@ -1801,17 +1826,14 @@ local function SendOrderRequest(offset, token)
             end)
             return
         end
-        if PQ.expansionLoad then
-            PQ:LoadNextExpansion()
-        else
-            PQ:SetLoading(false)
-            Rebuild()
-        end
+        PQ:LoadNextExpansion()
     end)
     activeCallback = cb
     local ST = Enum.CraftingOrderSortType or {}
     local function send()
-        canRequest = false
+        -- The window was closed meanwhile; opening it requests again.
+        if (SkillLineID() or 0) == 0 then return end
+        SelectSkillLine(PQ.expansionLoad.current)
         C_CraftingOrders.RequestCrafterOrders({
             orderType = Enum.CraftingOrderType.Npc,
             profession = prof,
@@ -1837,6 +1859,9 @@ local function SendOrderRequest(offset, token)
     end
 end
 
+-- The Blizzard window shares the request limit, so its requests count as well.
+hooksecurefunc(C_CraftingOrders, "RequestCrafterOrders", function() canRequest = false end)
+
 local function ExpansionsWithOrders()
     local list = {}
     local infos = C_TradeSkillUI.GetChildProfessionInfos and C_TradeSkillUI.GetChildProfessionInfos() or {}
@@ -1845,12 +1870,6 @@ local function ExpansionsWithOrders()
         if hasOrders and ExpansionKey(info) then list[#list + 1] = info end
     end
     return list
-end
-
-local function RefreshBlizzardWindow(info)
-    PQ.syncingExpansion = true
-    EventRegistry:TriggerEvent("Professions.SelectSkillLine", info)
-    PQ.syncingExpansion = nil
 end
 
 -- PQ.view is the choice for the open profession window: all expansions or the key of one.
@@ -1868,17 +1887,20 @@ function PQ:ApplyView()
     self.expansionDropdown:GenerateMenu()
 end
 
--- The game only returns the orders of the selected expansion, so all of them means selecting one after the other.
-function PQ:LoadAllExpansions(token)
-    local previous = self.expansionLoad
-    local home = previous and previous.profession == self.profession and previous.home or SkillLineID()
-    local expansions, homeInfo = {}, nil
-    for _, info in ipairs(ExpansionsWithOrders()) do
-        if info.professionID == home then homeInfo = info else expansions[#expansions + 1] = info end
+-- All expansions means requesting one after the other.
+function PQ:LoadExpansions(token, content)
+    local expansions = {}
+    if self.singleExpansion then
+        expansions[1] = self.singleExpansion.professionID
+    else
+        local home, hasHome = SkillLineID(), false
+        for _, info in ipairs(ExpansionsWithOrders()) do
+            if info.professionID == home then hasHome = true else expansions[#expansions + 1] = info.professionID end
+        end
+        -- The count on the Patron tab follows the last request, so the selected expansion comes last.
+        if hasHome then expansions[#expansions + 1] = home end
     end
-    -- The count on the Patron tab follows the last request, so the selected expansion comes last.
-    expansions[#expansions + 1] = homeInfo
-    self.expansionLoad = { token = token, home = home, profession = self.profession, expansions = expansions, index = 0, orders = {} }
+    self.expansionLoad = { token = token, content = content, profession = self.profession, expansions = expansions, index = 0, orders = {} }
     self:LoadNextExpansion()
 end
 
@@ -1886,38 +1908,25 @@ function PQ:LoadNextExpansion()
     local load = self.expansionLoad
     if load.token ~= requestToken then return end
     if not ProfessionsFrame or not ProfessionsFrame:IsShown() or CurrentProfession() ~= load.profession then
-        load.current = nil
         self:SetLoading(false)
         return
     end
     load.index = load.index + 1
-    local info = load.expansions[load.index]
-    if info then
-        load.current = info.professionID
-        C_TradeSkillUI.SetProfessionChildSkillLineID(info.professionID)
+    load.current = load.expansions[load.index]
+    if load.current then
         self.requestRetries = 0
         SendOrderRequest(0, load.token)
         return
     end
-    self.fetched = load.orders
-    self.fetchedAll = true
-    C_TradeSkillUI.SetProfessionChildSkillLineID(load.home)
-    -- The Blizzard window may have picked up another expansion meanwhile; its own expansion menu refreshes it this way.
-    RefreshBlizzardWindow(C_TradeSkillUI.GetChildProfessionInfo())
     self.expansionLoad = nil
     self:SetLoading(false)
+    if load.failed and #load.orders == 0 then return end
+    self.fetched = load.orders
+    self.fetchedContent = load.content
     Rebuild()
 end
 
-function PQ:CancelExpansionLoad()
-    local load = self.expansionLoad
-    self.expansionLoad = nil
-    if load and load.current and CurrentProfession() == load.profession then
-        C_TradeSkillUI.SetProfessionChildSkillLineID(load.home)
-    end
-end
-
--- An empty list shows the spinner; a list that is only refreshed stays visible, with a note in the top bar.
+-- An empty list shows the spinner; a list that is only refreshed stays visible, with its totals dimmed.
 function PQ:SetLoading(loading)
     self.loading = loading
     self.spinner:SetShown(loading and #orders == 0)
@@ -1930,39 +1939,40 @@ function PQ:Request()
         Say(L["Open a profession's Crafting Orders to load patron orders."])
         return
     end
+    RestoreSkillLine()
+    -- A window that just opened has no profession selected yet; Professions.ProfessionSelected requests again.
+    if (SkillLineID() or 0) == 0 then
+        requestToken = requestToken + 1
+        PQ.pendingSend = nil
+        PQ.expansionLoad = nil
+        PQ.awaitsProfession = true
+        PQ:SetLoading(true)
+        return
+    end
+    PQ.awaitsProfession = nil
     PQ:ApplyView()
     local all = ShowsAllExpansions()
-    local claimed = GetClaimed()
-    local keepsList = all and PQ.fetchedAll and PQ.profession == prof
-    -- Selecting another expansion while an order is claimed would open the Blizzard order view.
-    if claimed and keepsList then
+    local content = tostring(prof) .. ":" .. (all and ALL_EXPANSIONS or PQ.view)
+    -- While an order is claimed, other expansions are only requested when there is no list yet.
+    local switches = all or PQ.singleExpansion.professionID ~= SkillLineID()
+    if switches and GetClaimed() and PQ.fetchedContent == content then
+        PQ:SetLoading(PQ.expansionLoad ~= nil)
         Rebuild()
         return
     end
     PQ.profession = prof
     requestToken = requestToken + 1
-    if not keepsList then
-        PQ.fetched = {}
-        PQ.fetchedAll = false
-    end
     PQ.requestRetries = 0
     PQ.pendingSend = nil
-    local content = tostring(prof) .. ":" .. (all and ALL_EXPANSIONS or PQ.view)
     if PQ.loadedContent ~= content then
         PQ.loadedContent = content
+        PQ.fetched = {}
+        PQ.fetchedContent = nil
         wipe(orders)
         PQ:Refresh()
     end
     PQ:SetLoading(true)
-    if all and not claimed then
-        PQ:LoadAllExpansions(requestToken)
-    else
-        PQ:CancelExpansionLoad()
-        if not all and not claimed and SkillLineID() ~= PQ.singleExpansion.professionID then
-            RefreshBlizzardWindow(PQ.singleExpansion)
-        end
-        SendOrderRequest(0, requestToken)
-    end
+    PQ:LoadExpansions(requestToken, content)
 end
 
 -- ---------- craft ----------
@@ -2227,15 +2237,19 @@ local function IsCraftNextCandidate(e)
         and e.qualityKnown ~= false and HasMaterialsNow(e)
 end
 
+-- Compares the orders of all expansions with each other, not section by section.
 local function NextCraftableEntry()
-    local fallback
+    local best, bestSupplied
     for _, candidate in ipairs(orders) do
         if IsCraftNextCandidate(candidate) then
-            if #RegularMats(candidate.mats) == 0 then return candidate end
-            fallback = fallback or candidate
+            local supplied = #RegularMats(candidate.mats) == 0
+            if not best or (supplied and not bestSupplied)
+                or (supplied == bestSupplied and SortsBefore(candidate, best)) then
+                best, bestSupplied = candidate, supplied
+            end
         end
     end
-    return fallback
+    return best
 end
 
 local function TotalsText()
@@ -3120,7 +3134,8 @@ function PQ:Refresh()
 end
 
 function PQ:UpdateTotals()
-    self.totalsText:SetText(self.loading and L["Loading..."] or TotalsText())
+    self.totalsText:SetText(self.loading and #orders == 0 and L["Loading..."] or TotalsText())
+    self.totalsText:SetAlpha(self.loading and 0.5 or 1)
 end
 
 local craftNextButton = CreateFrame("Button", nil, PQ, "SecureActionButtonTemplate, UIPanelButtonTemplate")
@@ -3195,18 +3210,22 @@ totalsText:SetWordWrap(false)
 PQ.totalsText = totalsText
 
 EventRegistry:RegisterCallback("Professions.ProfessionSelected", function()
-    if PQ.syncingExpansion then return end
-    local load = PQ.expansionLoad
-    if load and load.profession == CurrentProfession() and load.current == SkillLineID() then return end
+    if PQ.awayLine then
+        PQ.homeLine = SkillLineID()
+        RestoreSkillLine()
+    end
+    requestToken = requestToken + 1
+    PQ.pendingSend = nil
     PQ.expansionLoad = nil
     -- A single expansion follows the choice made in the Blizzard window.
-    if PQ.singleExpansion and PQ.profession == CurrentProfession() then
+    if PQ.view and PQ.singleExpansion and PQ.profession == CurrentProfession() then
         PQ.view = ExpansionKey(C_TradeSkillUI.GetChildProfessionInfo()) or ALL_EXPANSIONS
         DB().lastExpansion = PQ.view
     end
-    if PQ:IsShown() and not InCombatLockdown() then
+    if PQ:IsShown() and (PQ.awaitsProfession or not InCombatLockdown()) then
         wipe(planCache)
-        PQ:Request()
+        -- The Blizzard window finishes its own update first.
+        C_Timer.After(0, function() if PQ:IsShown() then PQ:Request() end end)
     end
 end, expansionDropdown)
 

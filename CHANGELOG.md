@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Fixed: the list stayed on loading when the profession window was opened again.
+- Fixed: the button for the next order always went through Midnight before Khaz Algar. It now picks the best order across all expansions, by the column the list is sorted by.
+- Fixed: clicking an item in the bags could be blocked after the workbench was open.
+- The list and its totals stay visible while the orders are refreshed.
+
 ## 1.3.0
 
 - The orders of all expansions are shown on one page, with a header per expansion that shows its orders and concentration. Click a header to fold its section, or pick a single expansion from the menu as before.
